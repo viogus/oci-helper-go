@@ -82,6 +82,9 @@ func (s *Server) handleTenants(w http.ResponseWriter, r *http.Request) {
 		}
 		jsonOK(w, map[string]interface{}{"data": rows, "total": total, "page": page, "size": size})
 	case http.MethodPost:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		var t db.Tenant
 		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
 			s.apiErr(w, r, "invalid body: ", err)
@@ -100,11 +103,11 @@ func (s *Server) handleTenants(w http.ResponseWriter, r *http.Request) {
 		tCopy.KeyFile = keyPath
 		client, err := ociclient.NewClient(&tCopy, "")
 		if err != nil {
-			s.clientSafeErr(w, "OCI client error", err)
+			s.clientSafeErrReq(w, r, "OCI client error", err)
 			return
 		}
 		if err := client.ValidateCredentials(r.Context(), t.TenancyOCID); err != nil {
-			s.clientSafeErr(w, "OCI connectivity check failed", err)
+			s.clientSafeErrReq(w, r, "OCI connectivity check failed", err)
 			return
 		}
 		if err := s.store.CreateTenant(&t); err != nil {
@@ -119,6 +122,11 @@ func (s *Server) handleTenants(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTenantByID(w http.ResponseWriter, r *http.Request) {
+	// Tenant lifecycle and identity/credential mutations are admin-only.
+	// Reads stay available to operator ("user") sessions.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.requireAdmin(w, r) {
+		return
+	}
 	idStr := strings.TrimPrefix(r.URL.Path, "/api/tenants/")
 	idStr = strings.TrimSuffix(idStr, "/")
 

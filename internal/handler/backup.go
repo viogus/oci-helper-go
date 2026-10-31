@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -83,9 +84,10 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	store := s.store.WithContext(r.Context())
 	data := backupData{}
 
-	tenants, err := s.store.ListTenants()
+	tenants, err := store.ListTenants()
 	if err != nil {
 		s.apiErr(w, r, "list tenants: ", err)
 		return
@@ -97,7 +99,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	instances, err := s.store.ListInstances(0)
+	instances, err := store.ListInstances(0)
 	if err != nil {
 		s.apiErr(w, r, "list instances: ", err)
 		return
@@ -112,7 +114,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// export all config keys
-	configList, err := s.store.ListAllConfig()
+	configList, err := store.ListAllConfig()
 	if err != nil {
 		s.apiErr(w, r, "list config: ", err)
 		return
@@ -121,7 +123,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		data.Config = append(data.Config, dbConfig{Key: c.Key, Value: c.Value})
 	}
 
-	users, err := s.store.ListUsers()
+	users, err := store.ListUsers()
 	if err != nil {
 		s.apiErr(w, r, "list users: ", err)
 		return
@@ -129,7 +131,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	for _, u := range users {
 		// Re-read full rows so password hashes and MFA secrets survive
 		// backup/restore.
-		full, err := s.store.GetUserByUsername(u.Username)
+		full, err := store.GetUserByUsername(u.Username)
 		if err == nil && full != nil {
 			data.Users = append(data.Users, dbUser{
 				Username:     full.Username,
@@ -143,35 +145,35 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	// A failed table read must abort the backup — silently exporting an
 	// empty table produces a backup that restores as partial data loss.
-	if data.CfCfgs, err = s.store.ListCfCfgs(); err != nil {
+	if data.CfCfgs, err = store.ListCfCfgs(); err != nil {
 		s.apiErr(w, r, "list cf configs: ", err)
 		return
 	}
-	if data.IpData, err = s.store.ListIpData(0, ""); err != nil {
+	if data.IpData, err = store.ListIpData(0, ""); err != nil {
 		s.apiErr(w, r, "list ip data: ", err)
 		return
 	}
-	if data.SSHKeys, err = s.store.ListSSHKeys(0); err != nil {
+	if data.SSHKeys, err = store.ListSSHKeys(0); err != nil {
 		s.apiErr(w, r, "list ssh keys: ", err)
 		return
 	}
-	if data.InstancePlans, err = s.store.ListInstancePlans(0); err != nil {
+	if data.InstancePlans, err = store.ListInstancePlans(0); err != nil {
 		s.apiErr(w, r, "list instance plans: ", err)
 		return
 	}
-	if data.StockAlerts, err = s.store.ListStockAlerts(0); err != nil {
+	if data.StockAlerts, err = store.ListStockAlerts(0); err != nil {
 		s.apiErr(w, r, "list stock alerts: ", err)
 		return
 	}
-	if data.Tasks, err = s.store.ListTasks(); err != nil {
+	if data.Tasks, err = store.ListTasks(); err != nil {
 		s.apiErr(w, r, "list tasks: ", err)
 		return
 	}
-	if data.CreateTasks, err = s.store.ListCreateTasks(0); err != nil {
+	if data.CreateTasks, err = store.ListCreateTasks(0); err != nil {
 		s.apiErr(w, r, "list recurring tasks: ", err)
 		return
 	}
-	if data.DNGBindings, err = s.store.ListInstanceDNSBindings(""); err != nil {
+	if data.DNGBindings, err = store.ListInstanceDNSBindings(""); err != nil {
 		s.apiErr(w, r, "list dns bindings: ", err)
 		return
 	}
@@ -220,7 +222,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nTenants, nInstances, err := s.restoreData(req.Password, req.Data)
+	nTenants, nInstances, err := s.restoreDataCtx(r.Context(), req.Password, req.Data)
 	if err != nil {
 		// Restore errors are validation-oriented and safe to surface (they help
 		// the operator fix a bad backup); they never include filesystem paths
@@ -234,8 +236,14 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 
 // restoreData decrypts an encrypted backup payload and imports it into the
 // database (wiping existing data first). Returns restored tenant/instance
-// counts. Shared by the web restore endpoint and the Telegram restore flow.
+// counts. Used by the Telegram restore flow, which has no request context.
 func (s *Server) restoreData(password, data string) (int, int, error) {
+	return s.restoreDataCtx(context.Background(), password, data)
+}
+
+// restoreDataCtx is restoreData with request/operation cancellation.
+func (s *Server) restoreDataCtx(ctx context.Context, password, data string) (int, int, error) {
+	store := s.store.WithContext(ctx)
 	encrypted, err := base64.RawURLEncoding.DecodeString(data)
 	if err != nil {
 		return 0, 0, fmt.Errorf("invalid data: %w", err)
@@ -252,73 +260,73 @@ func (s *Server) restoreData(password, data string) (int, int, error) {
 	}
 
 	// clear existing data before restore
-	tx, err := s.store.BeginTx()
+	tx, err := store.BeginTx()
 	if err != nil {
 		return 0, 0, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback() // safe no-op after successful Commit
 
-	if err := s.store.ClearAllTx(tx); err != nil {
+	if err := store.ClearAllTx(tx); err != nil {
 		return 0, 0, fmt.Errorf("clear: %w", err)
 	}
 
 	for _, t := range payload.Tenants {
-		if err := s.store.CreateTenantImportWithIDTx(tx, t.ID, t.Name, t.UserOCID, t.TenancyOCID, t.Region, t.Fingerprint, t.KeyFile); err != nil {
+		if err := store.CreateTenantImportWithIDTx(tx, t.ID, t.Name, t.UserOCID, t.TenancyOCID, t.Region, t.Fingerprint, t.KeyFile); err != nil {
 			return 0, 0, fmt.Errorf("restore tenant: %w", err)
 		}
 	}
 	for _, i := range payload.Instances {
-		if err := s.store.UpsertInstanceImportTx(tx, i.ID, i.TenantID, i.Name, i.OCID, i.Shape, i.State, i.PublicIP, i.PrivateIP, i.Region, i.AvailabilityDomain, i.FaultDomain, i.ImageID, i.SubnetID, i.OCPU, i.MemoryGB, i.BootVolumeGB); err != nil {
+		if err := store.UpsertInstanceImportTx(tx, i.ID, i.TenantID, i.Name, i.OCID, i.Shape, i.State, i.PublicIP, i.PrivateIP, i.Region, i.AvailabilityDomain, i.FaultDomain, i.ImageID, i.SubnetID, i.OCPU, i.MemoryGB, i.BootVolumeGB); err != nil {
 			return 0, 0, fmt.Errorf("restore instance: %w", err)
 		}
 	}
 	for _, c := range payload.Config {
-		if err := s.store.SetConfigTx(tx, c.Key, c.Value); err != nil {
+		if err := store.SetConfigTx(tx, c.Key, c.Value); err != nil {
 			return 0, 0, fmt.Errorf("restore config: %w", err)
 		}
 	}
 	for _, u := range payload.Users {
-		if err := s.store.CreateUserImportTx(tx, u.Username, u.PasswordHash, u.Role, u.MFASecret, u.Email, u.MFAEnabled); err != nil {
+		if err := store.CreateUserImportTx(tx, u.Username, u.PasswordHash, u.Role, u.MFASecret, u.Email, u.MFAEnabled); err != nil {
 			return 0, 0, fmt.Errorf("restore user: %w", err)
 		}
 	}
 	for i := range payload.CfCfgs {
-		if err := s.store.CreateCfCfgImportTx(tx, &payload.CfCfgs[i]); err != nil {
+		if err := store.CreateCfCfgImportTx(tx, &payload.CfCfgs[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore cf config: %w", err)
 		}
 	}
 	for i := range payload.IpData {
-		if err := s.store.CreateIpDataImportTx(tx, &payload.IpData[i]); err != nil {
+		if err := store.CreateIpDataImportTx(tx, &payload.IpData[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore ip data: %w", err)
 		}
 	}
 	for i := range payload.SSHKeys {
-		if err := s.store.CreateSSHKeyImportTx(tx, &payload.SSHKeys[i]); err != nil {
+		if err := store.CreateSSHKeyImportTx(tx, &payload.SSHKeys[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore ssh key: %w", err)
 		}
 	}
 	for i := range payload.InstancePlans {
-		if err := s.store.CreateInstancePlanImportTx(tx, &payload.InstancePlans[i]); err != nil {
+		if err := store.CreateInstancePlanImportTx(tx, &payload.InstancePlans[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore instance plan: %w", err)
 		}
 	}
 	for i := range payload.StockAlerts {
-		if err := s.store.CreateStockAlertImportTx(tx, &payload.StockAlerts[i]); err != nil {
+		if err := store.CreateStockAlertImportTx(tx, &payload.StockAlerts[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore stock alert: %w", err)
 		}
 	}
 	for i := range payload.Tasks {
-		if err := s.store.CreateTaskImportTx(tx, &payload.Tasks[i]); err != nil {
+		if err := store.CreateTaskImportTx(tx, &payload.Tasks[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore task: %w", err)
 		}
 	}
 	for i := range payload.CreateTasks {
-		if err := s.store.CreateCreateTaskTx(tx, &payload.CreateTasks[i]); err != nil {
+		if err := store.CreateCreateTaskTx(tx, &payload.CreateTasks[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore recurring task: %w", err)
 		}
 	}
 	for i := range payload.DNGBindings {
-		if err := s.store.CreateInstanceDNSBindingImportTx(tx, &payload.DNGBindings[i]); err != nil {
+		if err := store.CreateInstanceDNSBindingImportTx(tx, &payload.DNGBindings[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore dns binding: %w", err)
 		}
 	}
@@ -333,15 +341,15 @@ func (s *Server) restoreData(password, data string) (int, int, error) {
 	if key, err := s.getSSHEncryptionKey(); err != nil {
 		log.Printf("[restore] reload ssh encryption key: %v", err)
 	} else {
-		s.store.SetSecretKey(key)
+		store.SetSecretKey(key)
 	}
 	// A backup can contain mfa_enabled=true without a secret (e.g. an
 	// interrupted setup). Enforcing that would 401 every login, so normalize
 	// it before refreshing the cache.
-	if enabled, _ := s.store.GetConfig("mfa_enabled"); enabled == "true" {
-		if secret, _ := s.store.GetConfig("mfa_secret"); secret == "" {
+	if enabled, _ := store.GetConfig("mfa_enabled"); enabled == "true" {
+		if secret, _ := store.GetConfig("mfa_secret"); secret == "" {
 			log.Printf("[restore] mfa_enabled without mfa_secret; disabling MFA")
-			_ = s.store.SetConfig("mfa_enabled", "false")
+			_ = store.SetConfig("mfa_enabled", "false")
 		}
 	}
 	// Restored config may enable MFA (or change the secret); refresh the

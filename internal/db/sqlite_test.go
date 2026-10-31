@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -55,5 +56,19 @@ func TestFileDBPragmasAndPool(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Error(err)
+	}
+}
+
+func TestWithContextCancelsQuery(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := store.WithContext(ctx).GetConfig("anything"); err == nil {
+		t.Fatal("canceled context did not abort the query")
 	}
 }

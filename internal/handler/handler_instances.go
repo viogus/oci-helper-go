@@ -418,6 +418,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	// Persist discovered regions back to tenant for next sync.
 	updateTenantRegions(s.store, tenantID, regions)
 
+	store := s.store.WithContext(r.Context())
 	totalCount := 0
 	for _, region := range regions {
 		client.SetRegion(region)
@@ -427,7 +428,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		for _, inst := range instances {
-			if err := s.store.UpsertInstance(ociToDB(inst, tenantID, region)); err != nil {
+			if err := store.UpsertInstance(ociToDB(inst, tenantID, region)); err != nil {
 				log.Printf("[sync] upsert %s: %v", strOr(inst.Id, ""), err)
 			}
 		}
@@ -435,7 +436,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Best-effort VNIC sync for public IP / private IP / subnet
-	s.syncVNICs(context.Background(), tenantID, regions)
+	s.syncVNICs(r.Context(), tenantID, regions)
 
 	s.audit(tenantID, "sync", fmt.Sprintf("synced %d instances across %d regions", totalCount, len(regions)), r)
 	jsonOK(w, map[string]interface{}{"count": totalCount, "regions": len(regions)})
@@ -488,7 +489,8 @@ func ociToDB(i core.Instance, tenantID int64, region string) *db.Instance {
 }
 
 func (s *Server) syncVNICs(ctx context.Context, tenantID int64, regions []string) {
-	instances, err := s.store.ListInstances(tenantID)
+	store := s.store.WithContext(ctx)
+	instances, err := store.ListInstances(tenantID)
 	if err != nil {
 		log.Printf("[syncVnics] list instances: %v", err)
 		return
@@ -497,7 +499,7 @@ func (s *Server) syncVNICs(ctx context.Context, tenantID int64, regions []string
 		return
 	}
 	// Fetch tenant once, create per-region clients in goroutines.
-	tenant, err := s.store.GetTenant(tenantID)
+	tenant, err := store.GetTenant(tenantID)
 	if err != nil || tenant == nil {
 		log.Printf("[syncVnics] tenant %d not found", tenantID)
 		return
@@ -555,7 +557,7 @@ func (s *Server) syncVNICs(ctx context.Context, tenantID int64, regions []string
 				inst.PublicIP = pubIP
 				inst.PrivateIP = privIP
 				inst.SubnetID = subnetID
-				if err := s.store.UpsertInstance(&inst); err != nil {
+				if err := store.UpsertInstance(&inst); err != nil {
 					mu.Lock()
 					log.Printf("[sync] upsert vnic %s: %v", inst.OCID, err)
 					mu.Unlock()

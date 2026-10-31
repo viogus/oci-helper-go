@@ -258,12 +258,12 @@ var migrations = []struct {
 }
 
 func (s *Store) runMigrations() error {
-	if _, err := s.db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+	if _, err := s.db.ExecContext(s.qctx(), `PRAGMA foreign_keys = ON`); err != nil {
 		return fmt.Errorf("pragma: %w", err)
 	}
 
 	// ensure schema_version table exists
-	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_version (
+	if _, err := s.db.ExecContext(s.qctx(), `CREATE TABLE IF NOT EXISTS schema_version (
 		version INTEGER PRIMARY KEY,
 		name TEXT NOT NULL,
 		applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -273,7 +273,7 @@ func (s *Store) runMigrations() error {
 
 	// get current version
 	var currentVersion int
-	if err := s.db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_version`).Scan(&currentVersion); err != nil {
+	if err := s.db.QueryRowContext(s.qctx(), `SELECT COALESCE(MAX(version), 0) FROM schema_version`).Scan(&currentVersion); err != nil {
 		return fmt.Errorf("read schema_version: %w", err)
 	}
 
@@ -288,7 +288,7 @@ func (s *Store) runMigrations() error {
 		log.Printf("[migrate] v%d: %s", m.Version, m.Name)
 
 		for _, ddl := range m.SQL {
-			if _, err := s.db.Exec(ddl); err != nil {
+			if _, err := s.db.ExecContext(s.qctx(), ddl); err != nil {
 				if strings.Contains(err.Error(), "duplicate column") {
 					log.Printf("[migrate] v%d: skipping already-applied DDL: %s", m.Version, ddl)
 					continue
@@ -296,12 +296,12 @@ func (s *Store) runMigrations() error {
 				return fmt.Errorf("migration v%d %s: %w", m.Version, m.Name, err)
 			}
 		}
-		if _, err := s.db.Exec(`INSERT INTO schema_version (version, name) VALUES (?, ?)`, m.Version, m.Name); err != nil {
+		if _, err := s.db.ExecContext(s.qctx(), `INSERT INTO schema_version (version, name) VALUES (?, ?)`, m.Version, m.Name); err != nil {
 			return fmt.Errorf("record migration v%d: %w", m.Version, err)
 		}
 	}
 	// Update query planner statistics after migrations.
-	if _, err := s.db.Exec(`PRAGMA optimize`); err != nil {
+	if _, err := s.db.ExecContext(s.qctx(), `PRAGMA optimize`); err != nil {
 		log.Printf("[migrate] PRAGMA optimize: %v", err)
 	}
 	return nil

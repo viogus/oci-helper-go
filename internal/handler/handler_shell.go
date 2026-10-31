@@ -40,23 +40,35 @@ var (
 )
 
 // tofuHostKeyCallback returns a HostKeyCallback that implements TOFU:
-// accepts the key on first connection, rejects on mismatch thereafter.
-func tofuHostKeyCallback(host string) gossh.HostKeyCallback {
+// accepts the key on first connection, rejects on mismatch thereafter. id must
+// identify the endpoint (instance OCID + address), not just the bare IP, so a
+// recreated instance does not inherit the old key forever.
+func tofuHostKeyCallback(id string) gossh.HostKeyCallback {
 	return func(hostname string, remote net.Addr, key gossh.PublicKey) error {
 		knownHostKeysMu.Lock()
 		defer knownHostKeysMu.Unlock()
-		stored, ok := knownHostKeys[host]
+		stored, ok := knownHostKeys[id]
 		if !ok {
-			knownHostKeys[host] = key
-			log.Printf("[shell] TOFU: accepted new host key for %s (%s)", host, gossh.FingerprintSHA256(key))
+			knownHostKeys[id] = key
+			log.Printf("[shell] TOFU: accepted new host key for %s (%s)", id, gossh.FingerprintSHA256(key))
 			return nil
 		}
 		if gossh.FingerprintSHA256(stored) != gossh.FingerprintSHA256(key) {
 			return fmt.Errorf("host key mismatch for %s: expected %s, got %s",
-				host, gossh.FingerprintSHA256(stored), gossh.FingerprintSHA256(key))
+				id, gossh.FingerprintSHA256(stored), gossh.FingerprintSHA256(key))
 		}
 		return nil
 	}
+}
+
+func sshHostKeyID(inst *db.Instance, host string) string {
+	if inst == nil {
+		return host
+	}
+	if inst.OCID != "" {
+		return inst.OCID + "|" + host
+	}
+	return inst.ID + "|" + host
 }
 
 var shellUpgrader = websocket.Upgrader{
@@ -330,7 +342,7 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) connectSSH(ctx context.Context, tenant *db.Tenant, inst *db.Instance, signer gossh.Signer, loginUser string) (*gossh.Client, func(), error) {
 	config := &gossh.ClientConfig{
 		Auth:            []gossh.AuthMethod{gossh.PublicKeys(signer)},
-		HostKeyCallback: tofuHostKeyCallback(inst.PublicIP),
+		HostKeyCallback: tofuHostKeyCallback(sshHostKeyID(inst, inst.PublicIP)),
 		Timeout:         10 * time.Second,
 	}
 	users := userCandidates(loginUser)
@@ -438,7 +450,7 @@ func (s *Server) connectViaConsoleProxy(ctx context.Context, tenant *db.Tenant, 
 	proxyConfig := &gossh.ClientConfig{
 		User:            proxyInfo.ProxyUser,
 		Auth:            []gossh.AuthMethod{gossh.PublicKeys(consoleSigner)},
-		HostKeyCallback: tofuHostKeyCallback(proxyInfo.ProxyHost),
+		HostKeyCallback: tofuHostKeyCallback("console|" + proxyInfo.ProxyHost),
 		Timeout:         15 * time.Second,
 	}
 

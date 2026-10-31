@@ -52,6 +52,10 @@ func TestNonAdminDeniedSensitiveEndpoints(t *testing.T) {
 		{http.MethodPost, "/api/admin/blacklist/clear", `{"ip":""}`},
 		{http.MethodPost, "/api/mfa/setup", ""},
 		{http.MethodPost, "/api/mfa/verify", `{"code":"000000"}`},
+		{http.MethodPost, "/api/tenants", `{}`},
+		{http.MethodPost, "/api/tenants/upload", ""},
+		{http.MethodGet, "/api/admin/hostkeys", ""},
+		{http.MethodPost, "/api/admin/hostkeys/reset", `{}`},
 	}
 	for _, ep := range endpoints {
 		resp := authedReqNoLogin(t, ts, ep.method, ep.path, ep.body, cookie)

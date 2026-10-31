@@ -387,7 +387,7 @@ func (s *Server) tgSSHExec(bot *telegram.Bot, chatID int64, text string) {
 	cfg := &gossh.ClientConfig{
 		User:            conn.Username,
 		Auth:            []gossh.AuthMethod{gossh.Password(conn.Password)},
-		HostKeyCallback: tofuHostKeyCallback(addr),
+		HostKeyCallback: tofuHostKeyCallback("tg|" + addr),
 		Timeout:         10 * time.Second,
 	}
 	client, err := gossh.Dial("tcp", addr, cfg)

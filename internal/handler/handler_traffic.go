@@ -558,7 +558,7 @@ func (s *Server) handleTrafficAccountStats(w http.ResponseWriter, r *http.Reques
 			if errors.Is(err, errNoSubscribedRegions) {
 				s.apiErr(w, r, "internal error", err)
 			} else {
-				s.clientSafeErr(w, "oci client init failed", err)
+				s.clientSafeErrReq(w, r, "oci client init failed", err)
 			}
 			return
 		}

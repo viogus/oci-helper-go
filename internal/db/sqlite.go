@@ -2,6 +2,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -14,6 +15,28 @@ type Store struct {
 	// secretKey, when 32 bytes, encrypts sensitive columns at rest
 	// (create_tasks.root_password). Nil/empty disables at-rest encryption.
 	secretKey []byte
+	// ctx is optional and set via WithContext. It lets a request/operation
+	// cancel database work without changing every method signature.
+	ctx context.Context
+}
+
+// WithContext returns a shallow copy of the store whose queries use ctx. The
+// underlying *sql.DB is shared, so callers can keep using the original store
+// for unrelated work; only the returned value carries the cancellation.
+func (s *Store) WithContext(ctx context.Context) *Store {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cp := *s
+	cp.ctx = ctx
+	return &cp
+}
+
+func (s *Store) qctx() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
 }
 
 func New(path string) (*Store, error) {

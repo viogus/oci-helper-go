@@ -434,6 +434,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/update/now", s.withAdmin(s.handleUpdateNow))
 	s.mux.HandleFunc("/api/admin/blacklist", s.withAdmin(s.handleAdminBlacklistList))
 	s.mux.HandleFunc("/api/admin/blacklist/clear", s.withAdmin(s.handleAdminBlacklistClear))
+	s.mux.HandleFunc("/api/admin/hostkeys", s.withAdmin(s.handleHostKeys))
+	s.mux.HandleFunc("/api/admin/hostkeys/reset", s.withAdmin(s.handleHostKeysReset))
 	s.mux.HandleFunc("/api/notify/test", s.withAuth(s.handleNotifyTest))
 	// Stock alerts
 	s.mux.HandleFunc("/api/stock-alerts", s.withAuth(s.handleStockAlerts))
@@ -515,10 +517,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/ip-info", s.handleIPInfo)
 
 	// G9: tenant upload (BEFORE wildcard /api/tenants/)
-	s.mux.HandleFunc("/api/tenants/upload", s.withAuth(s.withLong(s.handleTenantUpload)))
+	s.mux.HandleFunc("/api/tenants/upload", s.withAdmin(s.withLong(s.handleTenantUpload)))
 
 	// G15: batch refresh plan type (BEFORE wildcard /api/tenants/)
-	s.mux.HandleFunc("/api/tenants/refresh-plan-type/batch", s.withAuth(s.withLong(s.handleRefreshPlanTypeBatch)))
+	s.mux.HandleFunc("/api/tenants/refresh-plan-type/batch", s.withAdmin(s.withLong(s.handleRefreshPlanTypeBatch)))
 
 	// G11: captcha send
 	s.mux.HandleFunc("/api/captcha/send", s.withAuth(s.handleCaptchaSend))
@@ -934,7 +936,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := oauthHTTPClient.Post(tokenURL, "application/x-www-form-urlencoded", strings.NewReader(v.Encode()))
 	if err != nil {
-		s.clientSafeErr(w, "OAuth token exchange failed", err)
+		s.clientSafeErrReq(w, r, "OAuth token exchange failed", err)
 		return
 	}
 	defer resp.Body.Close()
@@ -943,7 +945,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		AccessToken string `json:"access_token"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
-		s.clientSafeErr(w, "OAuth token decode failed", err)
+		s.clientSafeErrReq(w, r, "OAuth token decode failed", err)
 		return
 	}
 	if tokenResp.AccessToken == "" {
@@ -954,13 +956,13 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	// get user info
 	userReq, err := http.NewRequest("GET", "https://www.googleapis.com/oauth2/v2/userinfo", nil)
 	if err != nil {
-		s.clientSafeErr(w, "OAuth userinfo request failed", err)
+		s.clientSafeErrReq(w, r, "OAuth userinfo request failed", err)
 		return
 	}
 	userReq.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
 	userResp, err := oauthHTTPClient.Do(userReq)
 	if err != nil {
-		s.clientSafeErr(w, "OAuth userinfo failed", err)
+		s.clientSafeErrReq(w, r, "OAuth userinfo failed", err)
 		return
 	}
 	defer userResp.Body.Close()
@@ -969,7 +971,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		Email string `json:"email"`
 	}
 	if err := json.NewDecoder(userResp.Body).Decode(&userInfo); err != nil {
-		s.clientSafeErr(w, "OAuth userinfo decode failed", err)
+		s.clientSafeErrReq(w, r, "OAuth userinfo decode failed", err)
 		return
 	}
 
@@ -1705,7 +1707,17 @@ func jsonErrStatus(w http.ResponseWriter, msg string, status int) {
 // OS filesystem, or any external system that may leak paths or tenancy
 // details in its error strings.
 func (s *Server) clientSafeErr(w http.ResponseWriter, publicMsg string, err error) {
-	s.logf(&http.Request{}, "%s: %v", publicMsg, err)
+	s.clientSafeErrReq(w, nil, publicMsg, err)
+}
+
+// clientSafeErrReq is clientSafeErr with the request attached so the server log
+// line carries the same req_id as the surrounding request log.
+func (s *Server) clientSafeErrReq(w http.ResponseWriter, r *http.Request, publicMsg string, err error) {
+	if r != nil {
+		s.logf(r, "%s: %v", publicMsg, err)
+	} else {
+		log.Printf("[api] %s: %v", publicMsg, err)
+	}
 	jsonErr(w, publicMsg)
 }
 

@@ -55,6 +55,13 @@ type Server struct {
 	ratelimit *loginRateLimiter
 	startTime time.Time
 	stopping  chan struct{}
+	stopOnce  sync.Once
+
+	// bgWG tracks long-lived background goroutines so Shutdown can wait for
+	// them before the database is closed by main. The audit flusher runs in a
+	// separate goroutine because it only exits after auditCh is closed.
+	bgWG      sync.WaitGroup
+	auditDone chan struct{}
 
 	// DNS auto-sync
 	dnsAutoSyncTrigger chan struct{}
@@ -69,8 +76,23 @@ type Server struct {
 	// Per-public-IP geolocation for the dashboard world map, keyed by IP.
 	geoCache map[string]geoEntry
 	geoMu    sync.Mutex
+	// geoLimiter caps upstream geolocation calls globally (the map fan-out and
+	// /api/ip-info share providers with strict free-tier limits).
+	geoLimiter *windowLimiter
+	// ipInfoCache caches /api/ip-info lookups separately from the instance map
+	// cache so unauthenticated callers cannot pollute/evict dashboard data.
+	ipInfoCache   map[string]geoEntry
+	ipInfoMu      sync.Mutex
+	ipInfoLimiter *keyedWindowLimiter
 
-	auditCh chan *db.AuditLog
+	// auditCh is guarded by auditMu: audit() takes the read lock and closeAudit
+	// takes the write lock, so a send can never race with close(auditCh).
+	auditMu     sync.RWMutex
+	auditCh     chan *db.AuditLog
+	auditClosed bool
+
+	// notifyCh decouples notification network calls from API responses.
+	notifyCh chan notifyJob
 
 	createTaskRunning sync.Map
 
@@ -91,14 +113,80 @@ type conversationEntry struct {
 	lastAccess time.Time
 }
 
-const maxConversationEntries = 200
-const conversationTTL = 1 * time.Hour
+const (
+	maxConversationEntries  = 200
+	maxConversationMessages = 40
+	maxConversationBytes    = 64 << 10
+	conversationTTL         = 1 * time.Hour
+)
+
+// conversationKey scopes an AI session to the authenticated user. Session IDs
+// come from the client and must never be usable to read another user's history.
+func conversationKey(user, sessionID string) string {
+	if user == "" || sessionID == "" {
+		return ""
+	}
+	return user + "\x00" + sessionID
+}
+
+// trimConversation keeps the newest messages within both the count and byte
+// limits. It never stores search/system context injected for a single request.
+func trimConversation(messages []ai.ChatMessage) []ai.ChatMessage {
+	if len(messages) > maxConversationMessages {
+		messages = messages[len(messages)-maxConversationMessages:]
+	}
+	total := 0
+	for _, m := range messages {
+		total += len(m.Role) + len(m.Content)
+	}
+	for len(messages) > 1 && total > maxConversationBytes {
+		total -= len(messages[0].Role) + len(messages[0].Content)
+		messages = messages[1:]
+	}
+	return append([]ai.ChatMessage(nil), messages...)
+}
+
+func (s *Server) loadConversation(key string) []ai.ChatMessage {
+	if key == "" {
+		return nil
+	}
+	s.conversationCacheMu.Lock()
+	defer s.conversationCacheMu.Unlock()
+	entry, ok := s.conversationCache[key]
+	if !ok {
+		return nil
+	}
+	return append([]ai.ChatMessage(nil), entry.messages...)
+}
+
+func (s *Server) saveConversation(key string, messages []ai.ChatMessage) {
+	if key == "" {
+		return
+	}
+	messages = trimConversation(messages)
+	now := time.Now()
+	s.conversationCacheMu.Lock()
+	defer s.conversationCacheMu.Unlock()
+	s.conversationCache[key] = conversationEntry{messages: messages, lastAccess: now}
+	// Enforce the global entry cap at insert time, not only on the 30-minute
+	// cleanup tick, so a burst of sessions cannot grow memory unbounded.
+	for len(s.conversationCache) > maxConversationEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for k, v := range s.conversationCache {
+			if oldestKey == "" || v.lastAccess.Before(oldest) {
+				oldestKey, oldest = k, v.lastAccess
+			}
+		}
+		delete(s.conversationCache, oldestKey)
+	}
+}
 
 func New(cfg *config.Config, store *db.Store) *Server {
 	s := &Server{
 		cfg:                 cfg,
 		store:               store,
-		auth:                auth.New(cfg.Username, cfg.Password, cfg.MFASecret, cfg.MFA, cfg.SecureCookies),
+		auth:                auth.New(cfg.Username, cfg.Password, cfg.MFASecret, cfg.MFA, cfg.SecureCookies, cfg.SessionKey),
 		mux:                 http.NewServeMux(),
 		worker:              NewWorker(store, cfg.KeysDir),
 		ratelimit:           newLoginRateLimiter(),
@@ -108,8 +196,13 @@ func New(cfg *config.Config, store *db.Store) *Server {
 		dnsSyncState:        dnsAutoSyncState{},
 		conversationCache:   make(map[string]conversationEntry),
 		conversationCacheMu: sync.Mutex{},
+		geoLimiter:          newWindowLimiter(40, time.Minute),
+		ipInfoCache:         make(map[string]geoEntry),
+		ipInfoLimiter:       newKeyedWindowLimiter(20, time.Minute),
+		notifyCh:            make(chan notifyJob, 128),
 	}
 	s.auditCh = make(chan *db.AuditLog, 1000)
+	s.auditDone = make(chan struct{})
 	trustedProxyNets = buildTrustedProxies(cfg.TrustedProxies)
 	// Install the at-rest secret key so sensitive columns (e.g. create-task
 	// root passwords) are encrypted before any handler or worker touches them.
@@ -120,18 +213,25 @@ func New(cfg *config.Config, store *db.Store) *Server {
 	}
 	s.refreshMFACache()
 	s.routes()
-	go s.worker.Run()
-	safeGo(s.startDNSAutoSync)
-	safeGo(s.startStockMonitor)
-	safeGo(s.conversationCacheCleanup)
-	safeGo(s.startCreateTaskScheduler)
-	safeGo(s.startDailyBroadcast)
-	safeGo(s.startVersionUpdateNotify)
-	safeGo(s.startupNotify)
-	safeGo(s.cleanLogTask)
-	safeGo(s.cleanTGSSHConns)
-	safeGo(func() { captchaCleanup(s.stopping) })
-	safeGo(s.flushAuditLogs)
+	s.safeGo(s.worker.Run)
+	s.safeGo(s.startDNSAutoSync)
+	s.safeGo(s.startStockMonitor)
+	s.safeGo(s.conversationCacheCleanup)
+	s.safeGo(s.startCreateTaskScheduler)
+	s.safeGo(s.startDailyBroadcast)
+	s.safeGo(s.startVersionUpdateNotify)
+	s.safeGo(s.startupNotify)
+	s.safeGo(s.cleanLogTask)
+	s.safeGo(s.cleanTGSSHConns)
+	s.safeGo(func() { captchaCleanup(s.stopping) })
+	s.safeGo(s.notifyLoop)
+	// The flusher is not part of bgWG: it only exits once auditCh is closed,
+	// so waiting for bgWG before closeAudit would deadlock.
+	go func() {
+		defer close(s.auditDone)
+		defer recoverBackground("flushAuditLogs")
+		s.flushAuditLogs()
+	}()
 	return s
 }
 
@@ -144,13 +244,60 @@ func (s *Server) refreshMFACache() {
 	s.mfaCacheMu.Unlock()
 }
 
-// Shutdown gracefully stops background workers.
+// Shutdown gracefully stops background workers. It is safe to call more than
+// once. HTTP handlers should already be drained (srv.Shutdown) before this is
+// called so no in-flight request is still using the store.
 func (s *Server) Shutdown() {
-	close(s.stopping)
-	s.worker.Shutdown()
-	s.ratelimit.stop()
-	s.auth.Close()
-	close(s.auditCh)
+	s.stopOnce.Do(func() {
+		close(s.stopping)
+
+		// Signal HTTP-independent workers first so they stop writing to the DB.
+		s.worker.Shutdown()
+		s.ratelimit.stop()
+		s.auth.Close()
+
+		// Wait for schedulers / task runners to exit. Bounded so a task stuck
+		// inside a slow OCI call cannot block process exit forever.
+		if !waitGroupTimeout(&s.bgWG, 5*time.Second) {
+			slog.Warn("background shutdown timed out; some goroutines are still running")
+		}
+
+		// Close the audit channel only after producers have stopped, then give
+		// the flusher a moment to drain the queue into SQLite.
+		s.closeAudit()
+		select {
+		case <-s.auditDone:
+		case <-time.After(2 * time.Second):
+			slog.Warn("audit log flush timed out")
+		}
+	})
+}
+
+// closeAudit marks the audit channel closed under the write lock. audit()
+// holds the read lock across its send, so it cannot panic with
+// "send on closed channel".
+func (s *Server) closeAudit() {
+	s.auditMu.Lock()
+	if !s.auditClosed {
+		s.auditClosed = true
+		close(s.auditCh)
+	}
+	s.auditMu.Unlock()
+}
+
+// waitGroupTimeout waits for wg, returning false if the timeout expires first.
+func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // clientForTenant resolves the tenant's key file path (may be relative filename)
@@ -223,12 +370,19 @@ func (s *Server) clientForInstance(tenantID int64, instanceID string, w http.Res
 	return client, tenant, true
 }
 
-// safeGo runs fn in a goroutine and recovers from panics, logging the stack.
-// Use it instead of a bare `go func()` for any background work spawned from a
-// request or scheduler: a panic there would otherwise crash the whole process
-// (net/http only recovers panics on the serving goroutine).
-func safeGo(fn func()) {
+// safeGo runs fn in a tracked background goroutine and recovers from panics,
+// logging the stack. Use it instead of a bare `go func()` for background work
+// spawned from a request or scheduler: a panic there would otherwise crash the
+// whole process (net/http only recovers panics on the serving goroutine), and
+// Shutdown would not wait for it.
+//
+// Request-scoped goroutines that are already joined by a local WaitGroup (WS
+// bridges, parallel API fan-out) should use `defer recoverBackground(...)`
+// instead so shutdown is not delayed by a client-held WebSocket.
+func (s *Server) safeGo(fn func()) {
+	s.bgWG.Add(1)
 	go func() {
+		defer s.bgWG.Done()
 		defer recoverBackground("safeGo")
 		fn()
 	}()
@@ -639,8 +793,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate password first (prevents MFA status leak via timing).
-	username, _, ok := s.auth.ValidateCredentials(r)
-	if !ok {
+	// Two credential sources are accepted:
+	//   1. the bootstrap OCI_USERNAME/OCI_PASSWORD pair (always admin), and
+	//   2. a users-table account with a bcrypt password hash (role from DB).
+	basicUser, basicPass, basicOK := r.BasicAuth()
+	var dbUser *db.User
+	if basicOK {
+		if u, err := s.store.GetUserByUsername(basicUser); err != nil {
+			log.Printf("[login] GetUserByUsername(%s): %v", basicUser, err)
+		} else {
+			dbUser = u
+		}
+	}
+	configuredAdmin := basicOK && basicUser == s.cfg.Username && s.auth.ValidatePassword(basicPass)
+	dbAuth := !configuredAdmin && basicOK && dbUser != nil &&
+		auth.ValidatePasswordHash(dbUser.PasswordHash, basicPass)
+	if !configuredAdmin && !dbAuth {
 		w.Header().Set("WWW-Authenticate", `Basic realm="oci-helper"`)
 		if !s.ratelimit.allow(ip) {
 			if err := s.store.AddLoginBlacklist(ip, "repeated login failures"); err != nil {
@@ -653,14 +821,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	// After password validation succeeds, check MFA.
 	// Per-user MFA takes precedence over global MFA.
-	user, userErr := s.store.GetUserByUsername(username)
-	if userErr != nil {
-		log.Printf("[login] GetUserByUsername(%s): %v", username, userErr)
-	}
-	if userErr == nil && user != nil && user.MFAEnabled {
-		// Per-user MFA is enabled — require TOTP
+	if dbUser != nil && dbUser.MFAEnabled {
+		// Per-user MFA is enabled — require TOTP. The identity key is the DB
+		// username so a code cannot be replayed for the same account.
 		totp := r.Header.Get("X-TOTP")
-		if totp == "" || !auth.ValidateTOTP(user.MFASecret, totp) {
+		if totp == "" || !s.auth.ValidateTOTP("user:"+dbUser.Username, dbUser.MFASecret, totp) {
 			if !s.ratelimit.allow(ip) {
 				_ = s.store.AddLoginBlacklist(ip, "repeated login failures")
 			}
@@ -675,7 +840,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.mfaCacheMu.RUnlock()
 		if mfaEnabled {
 			totp := r.Header.Get("X-TOTP")
-			if mfaSecret == "" || !auth.ValidateTOTP(mfaSecret, totp) {
+			if mfaSecret == "" || !s.auth.ValidateTOTP("global", mfaSecret, totp) {
 				if !s.ratelimit.allow(ip) {
 					_ = s.store.AddLoginBlacklist(ip, "repeated login failures")
 				}
@@ -688,9 +853,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Only set the session cookie after password AND MFA pass.
 	// This prevents the browser from receiving a cookie that is immediately
 	// invalidated, which can cause order-dependent behavior.
-	s.auth.SetLoginCookie(w, r, username, "admin")
+	role := "user"
+	if configuredAdmin {
+		role = "admin"
+	} else if dbUser != nil && (dbUser.Role == "admin" || dbUser.Role == "user") {
+		role = dbUser.Role
+	}
+	s.auth.SetLoginCookie(w, r, basicUser, role)
 	s.ratelimit.reset(ip)
-	jsonOK(w, map[string]string{"status": "ok"})
+	jsonOK(w, map[string]string{"status": "ok", "role": role})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -831,7 +1002,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	// Per-user MFA takes precedence over global MFA.
 	if oauthUser != nil && oauthUser.MFAEnabled {
 		// Per-user MFA is enabled — require TOTP
-		if totp == "" || !auth.ValidateTOTP(oauthUser.MFASecret, totp) {
+		if totp == "" || !s.auth.ValidateTOTP("user:"+oauthUser.Username, oauthUser.MFASecret, totp) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -842,7 +1013,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		mfaSecret := s.mfaCache.secret
 		s.mfaCacheMu.RUnlock()
 		if mfaEnabled {
-			if mfaSecret == "" || !auth.ValidateTOTP(mfaSecret, totp) {
+			if mfaSecret == "" || !s.auth.ValidateTOTP("global", mfaSecret, totp) {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -881,7 +1052,7 @@ func maskSecret(v string) string {
 var configSecretKeys = map[string]bool{
 	"telegram_token": true, "cloudflare_token": true,
 	"siliconflow_key": true, "google_client_secret": true,
-	"telegram_webhook_secret": true,
+	"telegram_webhook_secret": true, "dingtalk_webhook": true,
 }
 
 // oauthEmailAllowed reports whether email may sign in via Google OAuth.
@@ -947,6 +1118,20 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			jsonOK(w, map[string]string{"status": "ok", "unchanged": "true"})
 			return
 		}
+		// Refuse configurations that would lock every login out: MFA enabled
+		// without a secret, or clearing the secret while MFA is enabled.
+		if req.Key == "mfa_enabled" && req.Value == "true" {
+			if secret, _ := s.store.GetConfig("mfa_secret"); secret == "" {
+				jsonErr(w, "mfa_secret not set; call /api/mfa/setup first")
+				return
+			}
+		}
+		if req.Key == "mfa_secret" && strings.TrimSpace(req.Value) == "" {
+			if enabled, _ := s.store.GetConfig("mfa_enabled"); enabled == "true" {
+				jsonErr(w, "disable MFA before clearing mfa_secret")
+				return
+			}
+		}
 		if err := s.store.SetConfig(req.Key, req.Value); err != nil {
 			s.apiErr(w, r, "set config: ", err)
 			return
@@ -1007,7 +1192,7 @@ func (s *Server) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, "MFA not set up, call /api/mfa/setup first")
 		return
 	}
-	if !auth.ValidateTOTP(secret, req.Code) {
+	if !s.auth.ValidateTOTP("global", secret, req.Code) {
 		jsonErr(w, "invalid code")
 		return
 	}
@@ -1031,7 +1216,7 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	s.mfaCacheMu.RLock()
 	secret := s.mfaCache.secret
 	s.mfaCacheMu.RUnlock()
-	if secret == "" || !auth.ValidateTOTP(secret, req.Code) {
+	if secret == "" || !s.auth.ValidateTOTP("global", secret, req.Code) {
 		jsonErr(w, "valid TOTP code required to disable MFA")
 		return
 	}
@@ -1240,18 +1425,22 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 	if req.EnableInternet == nil {
 		useInternet = searchEnabled == "true"
 	}
-	// Session mode: server-side history, like the Java original.
+	// Session mode: server-side history, like the Java original. The cache key
+	// is scoped to the authenticated user so a client-supplied session_id
+	// cannot read or overwrite another user's conversation.
+	var convKey string
+	var history []ai.ChatMessage
+	var userMsg ai.ChatMessage
 	if req.SessionID != "" && req.Message != "" {
-		s.conversationCacheMu.Lock()
-		entry, ok := s.conversationCache[req.SessionID]
-		if !ok {
-			entry = conversationEntry{messages: []ai.ChatMessage{}}
+		sess := s.auth.GetSession(r)
+		user := ""
+		if sess != nil {
+			user = sess.User
 		}
-		entry.messages = append(entry.messages, ai.ChatMessage{Role: "user", Content: req.Message})
-		req.Messages = append([]ai.ChatMessage{}, entry.messages...)
-		entry.lastAccess = time.Now()
-		s.conversationCache[req.SessionID] = entry
-		s.conversationCacheMu.Unlock()
+		convKey = conversationKey(user, req.SessionID)
+		history = s.loadConversation(convKey)
+		userMsg = ai.ChatMessage{Role: "user", Content: req.Message}
+		req.Messages = append(append([]ai.ChatMessage(nil), history...), userMsg)
 	}
 	if useInternet && len(req.Messages) > 0 {
 		lastMsg := req.Messages[len(req.Messages)-1].Content
@@ -1290,14 +1479,9 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "data: %s\n\n", token)
 			flusher.Flush()
 		}
-		if req.SessionID != "" && streamText.Len() > 0 {
-			s.conversationCacheMu.Lock()
-			if entry, ok := s.conversationCache[req.SessionID]; ok {
-				entry.messages = append(entry.messages, ai.ChatMessage{Role: "assistant", Content: streamText.String()})
-				entry.lastAccess = time.Now()
-				s.conversationCache[req.SessionID] = entry
-			}
-			s.conversationCacheMu.Unlock()
+		if convKey != "" && streamText.Len() > 0 {
+			s.saveConversation(convKey, append(append([]ai.ChatMessage(nil), history...), userMsg,
+				ai.ChatMessage{Role: "assistant", Content: streamText.String()}))
 		}
 		fmt.Fprintf(w, "data: [DONE]\n\n")
 		flusher.Flush()
@@ -1309,14 +1493,9 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 		s.apiErr(w, r, "ai: ", err)
 		return
 	}
-	if req.SessionID != "" {
-		s.conversationCacheMu.Lock()
-		if entry, ok := s.conversationCache[req.SessionID]; ok {
-			entry.messages = append(entry.messages, ai.ChatMessage{Role: "assistant", Content: resp})
-			entry.lastAccess = time.Now()
-			s.conversationCache[req.SessionID] = entry
-		}
-		s.conversationCacheMu.Unlock()
+	if convKey != "" {
+		s.saveConversation(convKey, append(append([]ai.ChatMessage(nil), history...), userMsg,
+			ai.ChatMessage{Role: "assistant", Content: resp}))
 	}
 	jsonOK(w, map[string]string{"reply": resp})
 }
@@ -1372,6 +1551,13 @@ func (s *Server) audit(tenantID int64, action, detail string, r *http.Request) {
 		Action:   action,
 		Detail:   detail,
 		IP:       strings.TrimSpace(ip),
+	}
+	// Hold the read lock across the send; closeAudit takes the write lock, so
+	// a send after close is impossible (it is dropped instead of panicking).
+	s.auditMu.RLock()
+	defer s.auditMu.RUnlock()
+	if s.auditClosed {
+		return
 	}
 	select {
 	case s.auditCh <- log:
@@ -1559,16 +1745,35 @@ func (s *Server) handleAIChatCacheClear(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	sessionID := r.URL.Query().Get("session_id")
+	sess := s.auth.GetSession(r)
+	user := ""
+	if sess != nil {
+		user = sess.User
+	}
 	s.conversationCacheMu.Lock()
 	var cleared int
-	if sessionID != "" {
-		if _, ok := s.conversationCache[sessionID]; ok {
-			delete(s.conversationCache, sessionID)
+	switch {
+	case sessionID != "":
+		key := conversationKey(user, sessionID)
+		if _, ok := s.conversationCache[key]; ok {
+			delete(s.conversationCache, key)
 			cleared = 1
 		}
-	} else {
+	case sess != nil && sess.Role == "admin":
 		cleared = len(s.conversationCache)
 		s.conversationCache = make(map[string]conversationEntry)
+	case user != "":
+		prefix := user + "\x00"
+		for key := range s.conversationCache {
+			if strings.HasPrefix(key, prefix) {
+				delete(s.conversationCache, key)
+				cleared++
+			}
+		}
+	default:
+		s.conversationCacheMu.Unlock()
+		jsonErrStatus(w, "admin access required to clear all conversations", http.StatusForbidden)
+		return
 	}
 	s.conversationCacheMu.Unlock()
 	s.audit(0, "ai:cache-clear", fmt.Sprintf("cleared %d conversations (session=%s)", cleared, sessionID), r)

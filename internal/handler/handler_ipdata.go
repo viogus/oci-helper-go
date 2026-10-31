@@ -47,7 +47,7 @@ func (s *Server) handleIpData(w http.ResponseWriter, r *http.Request) {
 		// Special action: load OCI instance IPs
 		if req.Action == "load_oci" {
 			if req.TenantID == 0 {
-				safeGo(func() { s.handleIpDataLoadOCIGlobal(r) })
+				s.safeGo(func() { s.handleIpDataLoadOCIGlobal(r) })
 				jsonOK(w, map[string]string{"status": "started"})
 				return
 			}

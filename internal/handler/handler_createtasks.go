@@ -210,7 +210,7 @@ func (s *Server) pumpCreateTasks() {
 		}
 		s.createTaskRunning.Store(t.ID, true)
 		_ = s.store.SetCreateTaskLastRun(t.ID)
-		safeGo(func() {
+		s.safeGo(func() {
 			defer s.createTaskRunning.Delete(t.ID)
 			s.runCreateTask(t)
 		})

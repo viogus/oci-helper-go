@@ -411,6 +411,7 @@ func (s *Server) tgSSHExec(bot *telegram.Bot, chatID int64, text string) {
 	}
 	ch := make(chan result, 1)
 	go func() {
+		defer recoverBackground("tg-ssh-command")
 		out, err := session.CombinedOutput(command)
 		ch <- result{string(out), err}
 	}()

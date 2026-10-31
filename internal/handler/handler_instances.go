@@ -1264,11 +1264,11 @@ func (s *Server) handleAutoRescue(w http.ResponseWriter, r *http.Request) {
 	instanceID := req.InstanceID
 	keepBackup := req.KeepBackupVolume
 
-	go func() {
+	s.safeGo(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 		s.runAutoRescue(ctx, req.TenantID, instanceID, ocid, client, keepBackup)
-	}()
+	})
 
 	s.audit(req.TenantID, "instance:auto-rescue:started", req.InstanceID, r)
 	jsonOK(w, map[string]interface{}{"status": "running", "instance_id": req.InstanceID})
@@ -1543,12 +1543,13 @@ func (s *Server) handleStartVNC(w http.ResponseWriter, r *http.Request) {
 	}
 	// Start polling in background for connection to become active.
 	// Track goroutine exit via log; 2-min timeout bounds any leak.
-	go func() {
+	s.safeGo(func() {
 		defer log.Printf("[vnc] polling goroutine exited for conn=%s", strOr(conn.Id, ""))
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		// Cancel context early on server shutdown so goroutine exits immediately.
 		go func() {
+			defer recoverBackground("vnc-shutdown-watch")
 			select {
 			case <-s.stopping:
 				log.Printf("[vnc] shutdown, stopping poll for conn=%s", strOr(conn.Id, ""))
@@ -1563,7 +1564,7 @@ func (s *Server) handleStartVNC(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("[vnc] console connection active: %s (vnc=%s ssh=%s)",
 			*activeConn.Id, strOr(activeConn.VncConnectionString, ""), strOr(activeConn.ConnectionString, ""))
-	}()
+	})
 	s.audit(req.TenantID, "instance:vnc:start", req.InstanceID, r)
 	jsonOK(w, map[string]interface{}{
 		"status":                "creating",

@@ -53,36 +53,21 @@ func (s *Server) handleGlance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dbConn := s.store.DB()
-
-	var usersCount int64
-	if err := dbConn.QueryRow("SELECT COUNT(*) FROM users").Scan(&usersCount); err != nil {
-		log.Printf("[glance] users count: %v", err)
-	}
-
-	var tasksCount int64
-	if err := dbConn.QueryRow("SELECT COUNT(*) FROM tasks").Scan(&tasksCount); err != nil {
-		log.Printf("[glance] tasks count: %v", err)
-	}
-
-	var regionsCount int64
-	if err := dbConn.QueryRow("SELECT COUNT(DISTINCT region) FROM tenants").Scan(&regionsCount); err != nil {
-		log.Printf("[glance] regions count: %v", err)
-	}
-
-	var tenantsCount int64
-	if err := dbConn.QueryRow("SELECT COUNT(*) FROM tenants").Scan(&tenantsCount); err != nil {
-		log.Printf("[glance] tenants count: %v", err)
-	}
-
-	var instancesCount int64
-	if err := dbConn.QueryRow("SELECT COUNT(*) FROM instances").Scan(&instancesCount); err != nil {
-		log.Printf("[glance] instances count: %v", err)
-	}
-
-	var runningCount int64
-	if err := dbConn.QueryRow("SELECT COUNT(*) FROM instances WHERE state = 'RUNNING'").Scan(&runningCount); err != nil {
-		log.Printf("[glance] running count: %v", err)
+	var (
+		usersCount, tasksCount, regionsCount int64
+		tenantsCount, instancesCount         int64
+		runningCount                         int64
+	)
+	// One round trip instead of six on the (serialized) SQLite writer.
+	if err := s.store.DB().QueryRow(`SELECT
+		(SELECT COUNT(*) FROM users),
+		(SELECT COUNT(*) FROM tasks),
+		(SELECT COUNT(DISTINCT region) FROM tenants),
+		(SELECT COUNT(*) FROM tenants),
+		(SELECT COUNT(*) FROM instances),
+		(SELECT COUNT(*) FROM instances WHERE state = 'RUNNING')
+	`).Scan(&usersCount, &tasksCount, &regionsCount, &tenantsCount, &instancesCount, &runningCount); err != nil {
+		log.Printf("[glance] counts: %v", err)
 	}
 
 	// Add in-memory task count
@@ -539,17 +524,28 @@ func (s *Server) handleIPInfo(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, "invalid ip parameter")
 		return
 	}
+	// Rate-limit per caller and cache results so this public endpoint cannot be
+	// used to amplify traffic to the free geolocation providers.
+	if !s.ipInfoLimiter.allow(extractIP(r)) {
+		jsonErrStatus(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
 	// Match the frontend contract (IpInfo.vue): always include the resolved
 	// IP and the X-Forwarded-For chain alongside the geolocation fields.
 	info := map[string]interface{}{
 		"ip":        targetIP,
 		"forwarded": r.Header.Get("X-Forwarded-For"),
 	}
-	result, err := geoip.Lookup(targetIP)
-	if err != nil {
-		info["error"] = err.Error()
-		jsonOK(w, info)
-		return
+	result, ok := s.cachedIPInfo(targetIP)
+	if !ok {
+		var err error
+		result, err = geoip.Lookup(targetIP)
+		if err != nil {
+			info["error"] = err.Error()
+			jsonOK(w, info)
+			return
+		}
+		s.storeIPInfo(targetIP, result)
 	}
 	info["lat"] = result.Lat
 	info["lng"] = result.Lng

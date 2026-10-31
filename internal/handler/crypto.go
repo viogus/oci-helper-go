@@ -43,6 +43,18 @@ func (s *Server) getSSHEncryptionKey() ([]byte, error) {
 	return key, nil
 }
 
+// resetSSHEncryptionKey drops the cached key so the next getSSHEncryptionKey
+// call re-reads it from the environment / restored DB config. Required after a
+// backup restore, which may replace ssh_key_encryption_key: without it the
+// restored SSH private keys would be decrypted with the pre-restore key and
+// fail until the process is restarted.
+func (s *Server) resetSSHEncryptionKey() {
+	s.sshKeyMu.Lock()
+	s.sshKeyLoaded = false
+	s.sshKeyBytes = nil
+	s.sshKeyMu.Unlock()
+}
+
 // loadOrCreateSSHKey resolves the key without caching. Callers must hold
 // s.sshKeyMu.
 func (s *Server) loadOrCreateSSHKey() ([]byte, error) {

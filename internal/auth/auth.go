@@ -1,5 +1,4 @@
 // Package auth provides session-based authentication with bcrypt password validation,
-//
 package auth
 
 import (
@@ -7,8 +6,8 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/base64"
@@ -51,9 +50,16 @@ type Service struct {
 	revokedMu sync.Mutex
 	revoked   map[string]time.Time
 	stopCh    chan struct{}
+
+	// totpUsed records the last accepted TOTP time step per identity so a code
+	// cannot be replayed within its 30s validity window (we accept ±1 step).
+	totpMu   sync.Mutex
+	totpUsed map[string]int64
 }
 
-func New(username, password, mfaSecret string, mfaEnabled bool, secureCookies bool) *Service {
+// New creates an auth service. sessionKey may be nil, in which case a random
+// per-process key is generated (sessions then do not survive a restart).
+func New(username, password, mfaSecret string, mfaEnabled bool, secureCookies bool, sessionKey []byte) *Service {
 	s := &Service{
 		username:      username,
 		mfaSecret:     mfaSecret,
@@ -67,13 +73,17 @@ func New(username, password, mfaSecret string, mfaEnabled bool, secureCookies bo
 		}
 		s.passwordHash = hash
 	}
-	// generate session signing key
-	sk := make([]byte, 32)
-	if _, err := rand.Read(sk); err != nil {
-		panic("auth: crypto/rand.Read failed for session key: " + err.Error())
+	if len(sessionKey) == 32 {
+		s.sessionKey = append([]byte(nil), sessionKey...)
+	} else {
+		sk := make([]byte, 32)
+		if _, err := rand.Read(sk); err != nil {
+			panic("auth: crypto/rand.Read failed for session key: " + err.Error())
+		}
+		s.sessionKey = sk
 	}
-	s.sessionKey = sk
 	s.revoked = make(map[string]time.Time)
+	s.totpUsed = make(map[string]int64)
 	s.stopCh = make(chan struct{})
 	go s.cleanupRevoked()
 	return s
@@ -95,6 +105,17 @@ func (s *Service) cleanupRevoked() {
 				}
 			}
 			s.revokedMu.Unlock()
+
+			// TOTP replay entries are only useful while the step is inside the
+			// ±1-step window; prune anything older than ~10 minutes.
+			minStep := time.Now().Unix()/30 - 20
+			s.totpMu.Lock()
+			for id, step := range s.totpUsed {
+				if step < minStep {
+					delete(s.totpUsed, id)
+				}
+			}
+			s.totpMu.Unlock()
 		case <-s.stopCh:
 			return
 		}
@@ -349,14 +370,47 @@ func GenerateMFA() string {
 	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)
 }
 
-// ValidateTOTP verifies a TOTP code against a secret
-func ValidateTOTP(secret string, code string) bool {
-	if len(code) != 6 {
+// ValidatePasswordHash verifies a bcrypt hash from the users table. An empty
+// hash never matches, so users created without a password cannot log in.
+func ValidatePasswordHash(hash, password string) bool {
+	if hash == "" || password == "" {
 		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
+}
+
+// ValidateTOTP verifies a code and rejects replay of an already-used time
+// step for the same identity. identity should be stable per user ("global"
+// for the shared MFA secret).
+func (s *Service) ValidateTOTP(identity, secret, code string) bool {
+	step, ok := validateTOTPStep(secret, code)
+	if !ok {
+		return false
+	}
+	s.totpMu.Lock()
+	defer s.totpMu.Unlock()
+	if last, used := s.totpUsed[identity]; used && step <= last {
+		return false
+	}
+	s.totpUsed[identity] = step
+	return true
+}
+
+// ValidateTOTP verifies a TOTP code against a secret (stateless).
+// Prefer Service.ValidateTOTP for login flows, which also blocks replay.
+func ValidateTOTP(secret string, code string) bool {
+	_, ok := validateTOTPStep(secret, code)
+	return ok
+}
+
+// validateTOTPStep returns the time step that matched the code.
+func validateTOTPStep(secret string, code string) (int64, bool) {
+	if len(code) != 6 {
+		return 0, false
 	}
 	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(secret))
 	if err != nil {
-		return false
+		return 0, false
 	}
 	// check current and adjacent time steps (30s window, ±1 step)
 	now := time.Now().Unix()
@@ -364,10 +418,10 @@ func ValidateTOTP(secret string, code string) bool {
 	for _, step := range []int64{now / 30, now/30 - 1, now/30 + 1} {
 		generated := totpAt(key, step)
 		if subtle.ConstantTimeCompare([]byte(generated), expectedCode) == 1 {
-			return true
+			return step, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 func totpAt(key []byte, step int64) string {

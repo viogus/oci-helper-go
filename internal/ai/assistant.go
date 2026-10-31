@@ -1,5 +1,4 @@
 // Package ai provides a chat client for SiliconFlow's API (OpenAI-compatible)
-//
 package ai
 
 import (
@@ -9,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -122,6 +122,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []ChatMessage) (<-chan
 	go func() {
 		defer resp.Body.Close()
 		defer close(ch)
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[ai] stream reader panic: %v", r)
+			}
+		}()
 
 		reader := bufio.NewReader(resp.Body)
 		for {
@@ -173,7 +178,7 @@ func Search(query string) (string, error) {
 	defer resp.Body.Close()
 
 	var result struct {
-		AbstractText string `json:"AbstractText"`
+		AbstractText  string `json:"AbstractText"`
 		RelatedTopics []struct {
 			Text string `json:"Text"`
 		} `json:"RelatedTopics"`

@@ -1,5 +1,4 @@
 // Package cloudflare provides a lightweight HTTP client for the Cloudflare API v4.
-//
 package cloudflare
 
 import (
@@ -37,10 +36,10 @@ type DNSRecord struct {
 }
 
 type apiResponse[T any] struct {
-	Success  bool   `json:"success"`
-	Errors   []any  `json:"errors"`
-	Messages []any  `json:"messages"`
-	Result   T      `json:"result"`
+	Success  bool  `json:"success"`
+	Errors   []any `json:"errors"`
+	Messages []any `json:"messages"`
+	Result   T     `json:"result"`
 }
 
 func New(token string) *Client {

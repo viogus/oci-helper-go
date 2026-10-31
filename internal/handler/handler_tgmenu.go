@@ -633,7 +633,7 @@ func (s *Server) tgMFADisable(bot *telegram.Bot, chatID int64, code string) {
 	s.mfaCacheMu.RLock()
 	secret := s.mfaCache.secret
 	s.mfaCacheMu.RUnlock()
-	if secret == "" || !auth.ValidateTOTP(secret, code) {
+	if secret == "" || !s.auth.ValidateTOTP("global", secret, code) {
 		bot.SendMessage(chatID, "验证码无效。")
 		return
 	}

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -324,6 +325,24 @@ func (s *Server) restoreData(password, data string) (int, int, error) {
 
 	if err := tx.Commit(); err != nil {
 		return 0, 0, fmt.Errorf("commit: %w", err)
+	}
+	// The restore may have replaced ssh_key_encryption_key. Drop the cached key
+	// and re-install it from the restored config, otherwise restored private
+	// keys (encrypted with the backup's key) cannot be decrypted until restart.
+	s.resetSSHEncryptionKey()
+	if key, err := s.getSSHEncryptionKey(); err != nil {
+		log.Printf("[restore] reload ssh encryption key: %v", err)
+	} else {
+		s.store.SetSecretKey(key)
+	}
+	// A backup can contain mfa_enabled=true without a secret (e.g. an
+	// interrupted setup). Enforcing that would 401 every login, so normalize
+	// it before refreshing the cache.
+	if enabled, _ := s.store.GetConfig("mfa_enabled"); enabled == "true" {
+		if secret, _ := s.store.GetConfig("mfa_secret"); secret == "" {
+			log.Printf("[restore] mfa_enabled without mfa_secret; disabling MFA")
+			_ = s.store.SetConfig("mfa_enabled", "false")
+		}
 	}
 	// Restored config may enable MFA (or change the secret); refresh the
 	// in-memory cache so login enforcement matches the restored DB instead

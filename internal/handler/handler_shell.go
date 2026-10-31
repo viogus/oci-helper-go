@@ -182,7 +182,7 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── Establish SSH session ─────────────────────────────────────────
-	sshClient, cleanup, err := s.connectSSH(tenant, inst, signer, loginUser)
+	sshClient, cleanup, err := s.connectSSH(r.Context(), tenant, inst, signer, loginUser)
 	if err != nil {
 		sendWSError(wsConn, "SSH connection failed: "+err.Error())
 		return
@@ -253,6 +253,8 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer closeDone.Do(func() { close(done) })
+		defer recoverBackground("shell-stdout-to-ws")
 		merged := io.MultiReader(stdoutPipe, stderrPipe)
 		buf := make([]byte, 4096)
 		for {
@@ -276,6 +278,8 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer wg.Done()
 		defer stdinPipe.Close()
+		defer closeDone.Do(func() { close(done) })
+		defer recoverBackground("shell-ws-to-stdin")
 		for {
 			_, raw, readErr := wsConn.ReadMessage()
 			if readErr != nil {
@@ -323,7 +327,7 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 // users are tried in order.
 // Returns a cleanup function (non-nil only for console proxy path) that the caller
 // MUST defer/run when done with the client.
-func (s *Server) connectSSH(tenant *db.Tenant, inst *db.Instance, signer gossh.Signer, loginUser string) (*gossh.Client, func(), error) {
+func (s *Server) connectSSH(ctx context.Context, tenant *db.Tenant, inst *db.Instance, signer gossh.Signer, loginUser string) (*gossh.Client, func(), error) {
 	config := &gossh.ClientConfig{
 		Auth:            []gossh.AuthMethod{gossh.PublicKeys(signer)},
 		HostKeyCallback: tofuHostKeyCallback(inst.PublicIP),
@@ -357,7 +361,7 @@ func (s *Server) connectSSH(tenant *db.Tenant, inst *db.Instance, signer gossh.S
 	}
 
 	// ── Strategy 3: OCI Console Connection proxy ──────────────────────
-	return s.connectViaConsoleProxy(tenant, inst, config, loginUser)
+	return s.connectViaConsoleProxy(ctx, tenant, inst, config, loginUser)
 }
 
 // connectViaConsoleProxy creates an OCI Console Connection and uses it as an SSH tunnel.
@@ -371,7 +375,7 @@ func (s *Server) connectSSH(tenant *db.Tenant, inst *db.Instance, signer gossh.S
 // key generated per session. The caller's own signer (config.Auth) is used
 // only for the final hop into the instance, against the instance's own
 // authorized_keys.
-func (s *Server) connectViaConsoleProxy(tenant *db.Tenant, inst *db.Instance, config *gossh.ClientConfig, loginUser string) (*gossh.Client, func(), error) {
+func (s *Server) connectViaConsoleProxy(ctx context.Context, tenant *db.Tenant, inst *db.Instance, config *gossh.ClientConfig, loginUser string) (*gossh.Client, func(), error) {
 	client, err := s.clientFor(tenant)
 	if err != nil {
 		return nil, nil, fmt.Errorf("oci client: %w", err)
@@ -380,7 +384,10 @@ func (s *Server) connectViaConsoleProxy(tenant *db.Tenant, inst *db.Instance, co
 	// Extract instance OCID from composite ID
 	instanceOCID := inst.OCID
 
-	ctx := context.Background()
+	// The interactive shell may live for hours, but establishing the console
+	// connection should not: bound it and let client disconnects cancel it.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
 
 	consoleSigner, consolePub, err := newConsoleRSAKey()
 	if err != nil {

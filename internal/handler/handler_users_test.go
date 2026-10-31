@@ -3,6 +3,10 @@ package handler
 import (
 	"net/http"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/viogus/oci-helper-go/internal/db"
 )
 
 func TestHandleUsers_List(t *testing.T) {
@@ -178,4 +182,100 @@ func TestHandleUsers_DeleteLastAdmin(t *testing.T) {
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE admin when another exists: %d, want 200", resp2.StatusCode)
 	}
+}
+
+// TestDBUserLoginUsesDatabaseRole ensures users created through /api/users can
+// actually authenticate with their password and get their DB role (previously
+// only the bootstrap OCI_USERNAME/OCI_PASSWORD could log in).
+func TestDBUserLoginUsesDatabaseRole(t *testing.T) {
+	_, store, ts, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("s3cret"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatalf("hash: %v", err)
+	}
+	if err := store.CreateUser(&db.User{Username: "bob", PasswordHash: string(hash), Role: "user"}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	login := func(pass string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/login", nil)
+		req.SetBasicAuth("bob", pass)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("login: %v", err)
+		}
+		return resp
+	}
+
+	if resp := login("wrong"); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password: %d, want 401", resp.StatusCode)
+	}
+	resp := login("s3cret")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid DB password: %d, want 200", resp.StatusCode)
+	}
+	var cookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "oci_helper_session" {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("login did not set session cookie")
+	}
+
+	// A "user" role must not reach admin-only endpoints.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/users", nil)
+	req.AddCookie(cookie)
+	adminResp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/users: %v", err)
+	}
+	if adminResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("user role on admin endpoint: %d, want 403", adminResp.StatusCode)
+	}
+
+	// Promote to admin and confirm the same password now yields admin access.
+	u, _ := store.GetUserByUsername("bob")
+	if err := store.UpdateUserRole(u.ID, "admin"); err != nil {
+		t.Fatalf("update role: %v", err)
+	}
+	resp = login("s3cret")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-login: %d, want 200", resp.StatusCode)
+	}
+	for _, c := range resp.Cookies() {
+		if c.Name == "oci_helper_session" {
+			cookie = c
+		}
+	}
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/users", nil)
+	req.AddCookie(cookie)
+	adminResp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/users as admin: %v", err)
+	}
+	if adminResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin role on admin endpoint: %d, want 200", adminResp.StatusCode)
+	}
+}
+
+func TestDeleteLastAdminRejected(t *testing.T) {
+	_, store, ts, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	a := seedUser(t, store, "admin-a", "x", "admin")
+	resp := authedReq(t, ts, http.MethodDelete, "/api/users/"+itoa(a.ID), "")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("delete last admin: %d, want 400", resp.StatusCode)
+	}
+
+	b := seedUser(t, store, "admin-b", "x", "admin")
+	resp = authedReq(t, ts, http.MethodDelete, "/api/users/"+itoa(a.ID), "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete one of two admins: %d, want 200", resp.StatusCode)
+	}
+	_ = b
 }

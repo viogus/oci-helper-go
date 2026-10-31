@@ -1,5 +1,4 @@
 // Package main provides the oci-helper HTTP server entry point.
-//
 package main
 
 import (
@@ -122,35 +121,35 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	// graceful shutdown
+	// graceful shutdown: drain HTTP first (so no handler is still using the
+	// store), then stop background workers, then let main close the DB. The
+	// shutdown goroutine signals shutdownDone so main does not return/close the
+	// store while it is still in progress.
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
 		log.Println("shutting down...")
 
-		// Shut down background workers first with a timeout.
-		workerCtx, workerCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		done := make(chan struct{})
-		go func() { server.Shutdown(); close(done) }()
-		select {
-		case <-done:
-		case <-workerCtx.Done():
-			log.Println("background worker shutdown timed out")
-		}
-		workerCancel()
-
-		// Use a fresh context for HTTP server shutdown to avoid racing
-		// with the already-expired worker timeout.
-		httpCtx, httpCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer httpCancel()
+		// Stop accepting new connections and wait for in-flight handlers.
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		if err := srv.Shutdown(httpCtx); err != nil {
-			log.Printf("shutdown: %v", err)
+			log.Printf("http shutdown: %v", err)
 		}
+		httpCancel()
+
+		// Now no HTTP handler can still touch the store; stop the rest.
+		server.Shutdown()
 	}()
 
 	fmt.Printf("[oci-helper] listening on :%s\n", cfg.Port)
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		log.Fatalf("server: %v", err)
 	}
+	// ListenAndServe returns as soon as Shutdown closes the listener, which can
+	// be well before handlers have finished. Wait for the shutdown sequence so
+	// the deferred store.Close() runs last.
+	<-shutdownDone
 }

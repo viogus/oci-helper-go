@@ -2,9 +2,13 @@ package handler
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"sync"
 	"testing"
+
+	"github.com/viogus/oci-helper-go/internal/db"
 )
 
 // TestSSHEncryptionKeyPersistsAcrossRestart guards the 6eaaf89 regression:
@@ -108,5 +112,85 @@ func TestSSHEncryptionKeyEnvOverride(t *testing.T) {
 	}
 	if !bytes.Equal(got, envKey) {
 		t.Fatal("OCI_SSH_KEY_ENCRYPTION_KEY was not honoured")
+	}
+}
+
+// TestRestoreRefreshesSSHEncryptionKey guards the restore path: a backup may
+// replace ssh_key_encryption_key, so the restored private keys must be
+// decryptable immediately (without a process restart).
+func TestRestoreRefreshesSSHEncryptionKey(t *testing.T) {
+	srv, store, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	// The running process starts with key A.
+	keyA, err := srv.getSSHEncryptionKey()
+	if err != nil {
+		t.Fatalf("initial key: %v", err)
+	}
+
+	// The backup carries a different key B and a private key encrypted with B.
+	keyB := make([]byte, 32)
+	if _, err := rand.Read(keyB); err != nil {
+		t.Fatalf("random key: %v", err)
+	}
+	if bytes.Equal(keyA, keyB) {
+		t.Fatal("test keys unexpectedly equal")
+	}
+	const privatePEM = "-----BEGIN PRIVATE KEY-----\nrestored\n-----END PRIVATE KEY-----"
+	encPriv, err := encryptSSHPrivateKey(keyB, []byte(privatePEM))
+	if err != nil {
+		t.Fatalf("encrypt private key: %v", err)
+	}
+
+	tid := seedTenant(t, store)
+	payload := backupData{
+		Tenants: []dbTenant{{ID: tid, Name: "restored-tenant", Region: "us-ashburn-1"}},
+		Config: []dbConfig{{
+			Key:   "ssh_key_encryption_key",
+			Value: base64.StdEncoding.EncodeToString(keyB),
+		}},
+		SSHKeys: []db.SSHKey{{
+			Name:        "restored",
+			PublicKey:   "pub",
+			PrivateKey:  encPriv,
+			Fingerprint: "fp",
+			TenantID:    tid,
+		}},
+	}
+	plain, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	encrypted, err := encrypt(plain, "backup-password")
+	if err != nil {
+		t.Fatalf("encrypt backup: %v", err)
+	}
+
+	if _, _, err := srv.restoreData("backup-password", base64.RawURLEncoding.EncodeToString(encrypted)); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	gotKey, err := srv.getSSHEncryptionKey()
+	if err != nil {
+		t.Fatalf("key after restore: %v", err)
+	}
+	if !bytes.Equal(gotKey, keyB) {
+		t.Fatal("cached SSH key was not refreshed from the restored config")
+	}
+
+	keys, err := store.ListSSHKeys(0)
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("list ssh keys: %v (len=%d)", err, len(keys))
+	}
+	full, err := store.GetSSHKeyByID(keys[0].ID)
+	if err != nil || full == nil {
+		t.Fatalf("get restored ssh key: %v", err)
+	}
+	dec, err := decryptSSHPrivateKey(gotKey, full.PrivateKey)
+	if err != nil {
+		t.Fatalf("decrypt restored private key: %v", err)
+	}
+	if string(dec) != privatePEM {
+		t.Fatalf("decrypted key = %q, want %q", dec, privatePEM)
 	}
 }

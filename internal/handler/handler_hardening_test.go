@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/viogus/oci-helper-go/internal/ai"
 	"github.com/viogus/oci-helper-go/internal/db"
 )
 
@@ -256,5 +257,33 @@ func TestHandlerRecoversPanic(t *testing.T) {
 
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("panic handler status = %d, want 500", rr.Code)
+	}
+}
+
+func TestConversationKeyIsUserScoped(t *testing.T) {
+	if conversationKey("alice", "s1") == conversationKey("bob", "s1") {
+		t.Fatal("same session id produced the same cache key for different users")
+	}
+	if conversationKey("", "s1") != "" || conversationKey("alice", "") != "" {
+		t.Fatal("empty user/session must disable history")
+	}
+}
+
+func TestTrimConversationBounds(t *testing.T) {
+	msgs := make([]ai.ChatMessage, 0, maxConversationMessages+10)
+	for i := 0; i < maxConversationMessages+10; i++ {
+		msgs = append(msgs, ai.ChatMessage{Role: "user", Content: "x"})
+	}
+	if got := trimConversation(msgs); len(got) != maxConversationMessages {
+		t.Fatalf("count trim = %d, want %d", len(got), maxConversationMessages)
+	}
+
+	big := []ai.ChatMessage{
+		{Role: "user", Content: strings.Repeat("a", maxConversationBytes)},
+		{Role: "assistant", Content: "answer"},
+	}
+	trimmed := trimConversation(big)
+	if len(trimmed) != 1 || trimmed[0].Content != "answer" {
+		t.Fatalf("byte trim kept %d messages, want only the newest", len(trimmed))
 	}
 }

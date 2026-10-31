@@ -42,6 +42,9 @@ func setupTestServer(t *testing.T) (*Server, *db.Store, *httptest.Server, func()
 
 	cleanup := func() {
 		ts.Close()
+		// Drain HTTP handlers first, then stop background workers/schedulers so
+		// they do not keep querying the in-memory DB after it is closed.
+		srv.Shutdown()
 		store.Close()
 		// Clear in-memory tasks between tests to avoid cross-test pollution
 		memTasksMu.Lock()

@@ -90,6 +90,7 @@ func (s *Server) handleLogWS(w http.ResponseWriter, r *http.Request) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer recoverBackground("log-ws-reader")
 		for {
 			_, _, err := conn.ReadMessage()
 			if err != nil {

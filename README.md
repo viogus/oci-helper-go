@@ -225,7 +225,8 @@ volumes:
 |----------|---------|-------------|
 | `PORT` | `8818` | HTTP listen port |
 | `OCI_USERNAME` | `admin` | Panel login username |
-| `OCI_PASSWORD` | random | Panel login password (auto-generated if unset, printed to stderr) |
+| `OCI_PASSWORD` | random | Panel login password (auto-generated and saved to `.admin_password` next to the DB if unset; reused on restart) |
+| `OCI_SESSION_KEY` | random | base64-encoded 32-byte key for session cookies. Set it to keep sessions valid across restarts / multiple replicas (`openssl rand -base64 32`) |
 | `OCI_DB_PATH` | `/app/oci-helper/oci-helper.db` | SQLite database path |
 | `OCI_KEYS_DIR` | `/app/oci-helper/keys` | OCI API key PEM upload directory |
 | `OCI_LOG_FILE` | `/app/oci-helper/oci-helper.log` | Log file path (also logged to stderr) |

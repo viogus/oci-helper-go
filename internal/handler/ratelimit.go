@@ -82,12 +82,16 @@ func (rl *loginRateLimiter) clearBlockedIP(ip string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	if ip == "" {
-		// Clear all.
+		// Clear both the persistent block list and the failure counters;
+		// otherwise isBlocked still reports true until the 15-minute window
+		// expires because entries[ip].count >= maxHits.
 		rl.blockedIPs = make(map[string]time.Time)
+		rl.entries = make(map[string]*rateLimitEntry)
 		return true
 	}
 	_, exists := rl.blockedIPs[ip]
 	delete(rl.blockedIPs, ip)
+	delete(rl.entries, ip)
 	return exists
 }
 
@@ -135,4 +139,76 @@ func extractIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// windowLimiter is a process-wide fixed-window counter (e.g. max N geo
+// lookups per minute) shared by all callers.
+type windowLimiter struct {
+	mu     sync.Mutex
+	window time.Duration
+	max    int
+	start  time.Time
+	count  int
+}
+
+func newWindowLimiter(max int, window time.Duration) *windowLimiter {
+	return &windowLimiter{max: max, window: window}
+}
+
+func (l *windowLimiter) allow() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if l.start.IsZero() || now.Sub(l.start) >= l.window {
+		l.start = now
+		l.count = 1
+		return true
+	}
+	if l.count >= l.max {
+		return false
+	}
+	l.count++
+	return true
+}
+
+// keyedWindowLimiter is a per-key fixed-window counter for unauthenticated
+// endpoints (e.g. /api/ip-info keyed by caller IP).
+type keyedWindowLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*rateLimitEntry
+	window  time.Duration
+	max     int
+	lastGC  time.Time
+}
+
+func newKeyedWindowLimiter(max int, window time.Duration) *keyedWindowLimiter {
+	return &keyedWindowLimiter{
+		entries: make(map[string]*rateLimitEntry),
+		window:  window,
+		max:     max,
+	}
+}
+
+func (l *keyedWindowLimiter) allow(key string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.lastGC) > l.window {
+		for k, e := range l.entries {
+			if now.Sub(e.start) > l.window {
+				delete(l.entries, k)
+			}
+		}
+		l.lastGC = now
+	}
+	e, ok := l.entries[key]
+	if !ok || now.Sub(e.start) > l.window {
+		l.entries[key] = &rateLimitEntry{count: 1, start: now}
+		return true
+	}
+	if e.count >= l.max {
+		return false
+	}
+	e.count++
+	return true
 }

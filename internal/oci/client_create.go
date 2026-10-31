@@ -195,10 +195,10 @@ func (c *Client) createDefaultVCNWithSubnet(ctx context.Context, compartmentID s
 	}
 	subResp, err := c.vcn.CreateSubnet(ctx, core.CreateSubnetRequest{
 		CreateSubnetDetails: core.CreateSubnetDetails{
-			CompartmentId:          common.String(compartmentID),
-			VcnId:                  vcnID,
-			CidrBlock:              common.String("10.0.0.0/24"),
-			DisplayName:            common.String("oci-helper-subnet"),
+			CompartmentId:           common.String(compartmentID),
+			VcnId:                   vcnID,
+			CidrBlock:               common.String("10.0.0.0/24"),
+			DisplayName:             common.String("oci-helper-subnet"),
 			ProhibitInternetIngress: common.Bool(false),
 		},
 	})
@@ -513,11 +513,11 @@ type SecurityRuleOptions struct {
 
 func (c *Client) AddIngressRuleAdvanced(ctx context.Context, vcnID string, opts SecurityRuleOptions) error {
 	rule := core.IngressSecurityRule{
-		Protocol:     common.String(opts.Protocol),
-		Source:       common.String(opts.SourceOrDest),
-		IsStateless:  common.Bool(opts.Stateless),
-		Description:  stringPtrOrNil(opts.Description),
-		SourceType:   core.IngressSecurityRuleSourceTypeCidrBlock,
+		Protocol:    common.String(opts.Protocol),
+		Source:      common.String(opts.SourceOrDest),
+		IsStateless: common.Bool(opts.Stateless),
+		Description: stringPtrOrNil(opts.Description),
+		SourceType:  core.IngressSecurityRuleSourceTypeCidrBlock,
 	}
 	if opts.Protocol == "1" || opts.Protocol == "58" {
 		rule.IcmpOptions = &core.IcmpOptions{}
@@ -553,10 +553,10 @@ func (c *Client) AddIngressRuleAdvanced(ctx context.Context, vcnID string, opts 
 
 func (c *Client) AddEgressRuleAdvanced(ctx context.Context, vcnID string, opts SecurityRuleOptions) error {
 	rule := core.EgressSecurityRule{
-		Protocol:      common.String(opts.Protocol),
-		Destination:   common.String(opts.SourceOrDest),
-		IsStateless:   common.Bool(opts.Stateless),
-		Description:   stringPtrOrNil(opts.Description),
+		Protocol:        common.String(opts.Protocol),
+		Destination:     common.String(opts.SourceOrDest),
+		IsStateless:     common.Bool(opts.Stateless),
+		Description:     stringPtrOrNil(opts.Description),
 		DestinationType: core.EgressSecurityRuleDestinationTypeCidrBlock,
 	}
 	if opts.Protocol == "1" || opts.Protocol == "58" {

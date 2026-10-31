@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/oracle/oci-go-sdk/v65/core"
@@ -25,17 +26,22 @@ type Worker struct {
 	store   *db.Store
 	keysDir string
 	// restarts tracks panic-restart count for exponential backoff.
-	// Only accessed from the worker goroutine (even after panic recovery,
-	// defer runs sequentially before go w.Run() spawns the next goroutine),
-	// so no mutex is needed.
+	// Only accessed from the single Run goroutine (loop() recovers panics and
+	// returns to Run, which stays in the same goroutine), so no mutex is needed.
 	restarts int
 	stop     chan struct{}
 	// notify is signalled when a new pending task is created to wake the
 	// worker immediately instead of waiting for the next poll interval.
 	notify chan struct{}
+	// done is closed when Run returns. Shutdown waits for it before waiting on
+	// taskWG, so processNext cannot call taskWG.Add concurrently with Wait.
+	done chan struct{}
 	// batchSem limits concurrent batch operations to 5 — prevents resource
 	// exhaustion when multiple tenants run batch create/start in parallel.
 	batchSem chan struct{}
+	// taskWG tracks in-flight task goroutines so Shutdown can wait for them
+	// before ResetRunningTasks and before main closes the database.
+	taskWG sync.WaitGroup
 }
 
 // NewWorker creates a Worker with the given store and keys directory.
@@ -45,6 +51,7 @@ func NewWorker(store *db.Store, keysDir string) *Worker {
 		keysDir:  keysDir,
 		stop:     make(chan struct{}),
 		notify:   make(chan struct{}, 1),
+		done:     make(chan struct{}),
 		batchSem: make(chan struct{}, 5),
 	}
 }
@@ -69,13 +76,33 @@ func (w *Worker) Shutdown() {
 	default:
 	}
 	log.Println("[worker] shutting down...")
-	// Signal the worker goroutine to stop BEFORE resetting running tasks.
-	// This avoids a race where ResetRunningTasks sets "running"→"pending"
-	// then the worker goroutine re-sets it back to "running" before
-	// processing the stop channel.
+	// Signal the worker goroutine and any in-flight task runner to stop BEFORE
+	// resetting running tasks. This avoids a race where ResetRunningTasks sets
+	// "running"→"pending" then a task goroutine re-sets it back to "running".
 	close(w.stop)
-	// Reset running tasks so they are not orphaned. The worker goroutine
-	// is no longer processing, so this is safe.
+
+	// Wait for the polling loop to exit first: after that, no goroutine can
+	// call taskWG.Add again, so taskWG.Wait is safe.
+	select {
+	case <-w.done:
+	case <-time.After(5 * time.Second):
+		log.Println("[worker] shutdown: timed out waiting for polling loop")
+	}
+
+	// Wait for task runners to observe w.stop. Bounded: a runner may be inside
+	// a long OCI call (up to a few minutes); process exit is still safe, and
+	// ResetRunningTasks below makes the task resumable on next start.
+	done := make(chan struct{})
+	go func() {
+		w.taskWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		log.Println("[worker] shutdown: timed out waiting for in-flight tasks")
+	}
+
 	if n, err := w.store.ResetRunningTasks(); err != nil {
 		log.Printf("[worker] shutdown: reset running tasks: %v", err)
 	} else if n > 0 {
@@ -93,6 +120,7 @@ func (w *Worker) newClient(t *db.Tenant) (*ociclient.Client, error) {
 // On startup, resets any "running" tasks (interrupted by previous shutdown) back to "pending".
 // Auto-restarts on panic with exponential backoff (resets after 50 consecutive panics).
 func (w *Worker) Run() {
+	defer close(w.done)
 	log.Println("[worker] started")
 
 	// ── Checkpoint resume: reset interrupted tasks ──────────────────
@@ -102,24 +130,44 @@ func (w *Worker) Run() {
 		log.Printf("[worker] checkpoint-resume: reset %d interrupted task(s) to pending", n)
 	}
 
-	defer func() {
-		if r := recover(); r != nil {
-			w.restarts++
-			if w.restarts > 50 {
-				log.Printf("[worker] panicked %d times, resetting restart counter", w.restarts)
-				w.restarts = 0
-			}
-			backoff := time.Duration(w.restarts) * 10 * time.Second
-			log.Printf("[worker] panic: %v — restart in %v (attempt %d)", r, backoff, w.restarts)
-			time.Sleep(backoff)
-			go w.Run()
-		}
-	}()
 	for {
+		if !w.loop() {
+			log.Println("[worker] stopped")
+			return
+		}
+
+		// loop() returned true: it panicked and recovered. Back off and retry
+		// in this same goroutine so the worker stays tracked by Server.bgWG.
+		w.restarts++
+		if w.restarts > 50 {
+			log.Printf("[worker] panicked %d times, resetting restart counter", w.restarts)
+			w.restarts = 0
+		}
+		backoff := time.Duration(w.restarts) * 10 * time.Second
+		log.Printf("[worker] restarting in %v (attempt %d)", backoff, w.restarts)
 		select {
 		case <-w.stop:
 			log.Println("[worker] stopped")
 			return
+		case <-time.After(backoff):
+		}
+	}
+}
+
+// loop runs the polling loop until w.stop is closed (returns false) or a panic
+// is recovered (returns true so Run can restart it with backoff).
+func (w *Worker) loop() (restart bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[worker] panic: %v\n%s", r, debug.Stack())
+			restart = true
+		}
+	}()
+
+	for {
+		select {
+		case <-w.stop:
+			return false
 		case <-w.notify:
 			w.processNext()
 		case <-time.After(pollInterval):
@@ -148,9 +196,9 @@ func (w *Worker) processNext() {
 		}
 		switch t.Type {
 		case "batch_start":
-			go w.runWithSem(t, w.runBatchStart)
+			w.startTask(t, w.runBatchStart)
 		case "batch_create":
-			go w.runWithSem(t, w.runBatchCreate)
+			w.startTask(t, w.runBatchCreate)
 		case "batch_create_multi":
 			// Parent task — stays running until all children finish.
 			// updateParentProgress (called by children) handles the
@@ -162,11 +210,27 @@ func (w *Worker) processNext() {
 	}
 }
 
+// startTask launches a task runner in a tracked goroutine so Shutdown can
+// wait for it before resetting running tasks / closing the database.
+func (w *Worker) startTask(t *db.Task, fn func(*db.Task)) {
+	w.taskWG.Add(1)
+	go func() {
+		defer w.taskWG.Done()
+		w.runWithSem(t, fn)
+	}()
+}
+
 // runWithSem wraps a task runner with semaphore-based concurrency limiting.
 // A panic in the runner is recovered and marks the task failed, so one bad
 // task cannot take down the whole process (it runs in its own goroutine).
 func (w *Worker) runWithSem(t *db.Task, fn func(*db.Task)) {
-	w.batchSem <- struct{}{}
+	// Do not start new work after shutdown has been signalled.
+	select {
+	case w.batchSem <- struct{}{}:
+	case <-w.stop:
+		w.store.UpdateTaskStatus(t.ID, "pending", 0, "interrupted by shutdown")
+		return
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[worker] panic in task %d (%s): %v\n%s", t.ID, t.Type, r, debug.Stack())

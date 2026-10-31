@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"testing"
 
 	"github.com/viogus/oci-helper-go/internal/telegram"
-	"testing"
 )
 
 // TestTGInstID verifies that composite "tenantID:ocid" instance IDs survive
@@ -84,7 +86,7 @@ func TestTGCallbackOrdering(t *testing.T) {
 	srv, _, _, cleanup := setupTestServer(t)
 	defer cleanup()
 
-	bot := telegram.New("dummy-token-for-test")
+	bot := newStubTelegramBot(t)
 
 	// "ai" (generic) flips the chat into AI-waiting mode...
 	srv.handleTGCallback(bot, 123, 1, "cb1", "ai")
@@ -120,4 +122,16 @@ func TestTGCallbackOrdering(t *testing.T) {
 	// panic or mis-split the composite id.
 	srv.handleTGCallback(bot, 126, 1, "cb4", "instances:terminate:1:ocid1.instance.oc1.xyz")
 	srv.handleTGCallback(bot, 127, 1, "cb5", "instances:terminate:confirm:1:ocid1.instance.oc1.xyz:keep")
+}
+
+// newStubTelegramBot points the Telegram client at a local stub so callback
+// routing tests never dial api.telegram.org (which made them slow and flaky).
+func newStubTelegramBot(t *testing.T) *telegram.Bot {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{}}`))
+	}))
+	t.Cleanup(srv.Close)
+	return telegram.NewWithBaseURL("dummy-token-for-test", srv.URL+"/bot")
 }

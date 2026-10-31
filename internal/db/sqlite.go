@@ -4,6 +4,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -16,15 +17,27 @@ type Store struct {
 }
 
 func New(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path+"?_journal=WAL&_busy_timeout=5000")
+	// Apply pragmas on every pooled connection, not just the one that ran the
+	// migrations. WAL allows concurrent readers while SQLite still serializes
+	// writers; _txlock=immediate avoids a deferred read→write lock upgrade
+	// returning SQLITE_BUSY.
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	dsn := path + sep + "_journal=WAL&_busy_timeout=5000&_foreign_keys=on&_synchronous=NORMAL&_txlock=immediate"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// Single connection avoids SQLITE_BUSY under concurrent writes and keeps
-	// :memory: databases (used in tests) working correctly — in-memory DBs
-	// are per-connection, so pooling would give each query a different schema.
-	// WAL mode already allows concurrent reads within the single connection.
-	db.SetMaxOpenConns(1)
+	// :memory: databases are per-connection, so pooling would give each query
+	// a different schema. File-backed DBs can safely use a small read pool.
+	if path == ":memory:" {
+		db.SetMaxOpenConns(1)
+	} else {
+		db.SetMaxOpenConns(4)
+		db.SetMaxIdleConns(4)
+	}
 
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {

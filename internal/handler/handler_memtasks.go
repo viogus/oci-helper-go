@@ -150,9 +150,9 @@ func (s *Server) handleMemTasks(w http.ResponseWriter, r *http.Request, taskType
 
 			// Start background retry loop
 			if taskType == "change_ip" {
-				safeGo(func() { s.runChangeIPLoop(task) })
+				s.safeGo(func() { s.runChangeIPLoop(task) })
 			} else {
-				safeGo(func() { s.runUpdateCfgLoop(task) })
+				s.safeGo(func() { s.runUpdateCfgLoop(task) })
 			}
 			s.audit(req.TenantID, "mem-task:add:"+taskType, req.InstanceID, r)
 			jsonOK(w, map[string]string{"task_id": id, "status": "started"})

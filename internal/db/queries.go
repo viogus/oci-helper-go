@@ -60,6 +60,12 @@ func (s *Store) DeleteTenant(id int64) error {
 	return err
 }
 
+// UpdateTenantBasic updates the operator-editable tenant fields.
+func (s *Store) UpdateTenantBasic(id int64, name, region string) error {
+	_, err := s.db.Exec(`UPDATE tenants SET name=?, region=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, name, region, id)
+	return err
+}
+
 func (s *Store) DeleteTenantCascade(id int64) error {
 	tx, err := s.BeginTx()
 	if err != nil {
@@ -1187,6 +1193,11 @@ func (s *Store) UpdateUserPassword(id int64, hash string) error {
 	return err
 }
 
+func (s *Store) UpdateUserRole(id int64, role string) error {
+	_, err := s.db.Exec(`UPDATE users SET role=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, role, id)
+	return err
+}
+
 func (s *Store) UpdateUserMFA(id int64, secret string, enabled bool) error {
 	_, err := s.db.Exec(`UPDATE users SET mfa_secret=?, mfa_enabled=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, secret, enabled, id)
 	return err
@@ -1195,6 +1206,19 @@ func (s *Store) UpdateUserMFA(id int64, secret string, enabled bool) error {
 func (s *Store) DeleteUser(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM users WHERE id=?`, id)
 	return err
+}
+
+// DeleteUserIfNotLastAdmin deletes a user unless it is the only remaining
+// admin. The guard is part of the DELETE statement so two concurrent deletes
+// cannot both pass a separate count check and leave zero admins.
+func (s *Store) DeleteUserIfNotLastAdmin(id int64) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM users
+		WHERE id=? AND (role <> 'admin' OR (SELECT COUNT(*) FROM users WHERE role='admin') > 1)`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // ── Stock Alerts ────────────────────────────────────────────────────────

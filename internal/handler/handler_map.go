@@ -97,7 +97,7 @@ func (s *Server) handleInstanceMap(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jsonOK(w, map[string]interface{}{
-		"points":  points,
+		"points": points,
 		// pending > 0 means some IPs are still unresolved; the SPA polls a few
 		// times so the map completes without a manual refresh.
 		"pending": pending,
@@ -156,9 +156,18 @@ func (s *Server) lookupGeo(ips []string) {
 	if len(ips) == 0 {
 		return
 	}
+	started := 0
 	done := make(chan struct{}, len(ips))
 	for _, ip := range ips {
+		// Global budget: the free geo providers allow only a few dozen calls
+		// per minute, so per-request caps alone are not enough when several
+		// dashboards are open at once.
+		if !s.geoLimiter.allow() {
+			continue
+		}
+		started++
 		go func(ip string) {
+			defer recoverBackground("geo-lookup")
 			info, err := geoip.Lookup(ip)
 			if err != nil {
 				info = nil
@@ -169,9 +178,12 @@ func (s *Server) lookupGeo(ips []string) {
 			done <- struct{}{}
 		}(ip)
 	}
+	if started == 0 {
+		return
+	}
 
 	deadline := time.After(geoFillBudget)
-	for range ips {
+	for i := 0; i < started; i++ {
 		select {
 		case <-done:
 		case <-deadline:
@@ -188,4 +200,37 @@ func (s *Server) snapshotGeoCache() map[string]geoEntry {
 		out[k] = v
 	}
 	return out
+}
+
+const (
+	ipInfoTTL = 10 * time.Minute
+	// ipInfoCacheMax bounds memory for the public /api/ip-info endpoint.
+	ipInfoCacheMax = 2000
+)
+
+func (s *Server) cachedIPInfo(ip string) (*geoip.Info, bool) {
+	s.ipInfoMu.Lock()
+	defer s.ipInfoMu.Unlock()
+	e, ok := s.ipInfoCache[ip]
+	if !ok || e.info == nil || time.Since(e.at) >= ipInfoTTL {
+		if ok {
+			delete(s.ipInfoCache, ip)
+		}
+		return nil, false
+	}
+	return e.info, true
+}
+
+func (s *Server) storeIPInfo(ip string, info *geoip.Info) {
+	if info == nil {
+		return
+	}
+	s.ipInfoMu.Lock()
+	defer s.ipInfoMu.Unlock()
+	if len(s.ipInfoCache) >= ipInfoCacheMax {
+		// Simple bound: the cache is a rate-limit amplifier guard, not
+		// persistent state, so dropping everything is acceptable.
+		s.ipInfoCache = make(map[string]geoEntry)
+	}
+	s.ipInfoCache[ip] = geoEntry{info: info, at: time.Now()}
 }

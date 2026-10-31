@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -13,7 +14,12 @@ import (
 
 // startupNotify reports a successful panel start to the configured channels.
 func (s *Server) startupNotify() {
-	time.Sleep(2 * time.Second)
+	// Interruptible delay: Shutdown must not block for 2s waiting on this.
+	select {
+	case <-time.After(2 * time.Second):
+	case <-s.stopping:
+		return
+	}
 	s.notifyGlobal(fmt.Sprintf("【oci-helper】服务启动成功，当前版本：%s", version))
 }
 
@@ -145,8 +151,11 @@ func (s *Server) cleanLogTask() {
 				logFile = os.Getenv("OCI_LOG_FILE")
 			}
 			if logFile != "" {
-				if err := os.Truncate(logFile, 0); err != nil {
-					log.Printf("[clean-log] truncate %s: %v", logFile, err)
+				// Keep one archived copy before truncating; the logger holds the
+				// file open, so rename+recreate would silently write to the old
+				// inode until restart.
+				if err := archiveThenTruncate(logFile, logFile+".1"); err != nil {
+					log.Printf("[clean-log] rotate %s: %v", logFile, err)
 				}
 			}
 		}
@@ -173,4 +182,29 @@ func (s *Server) cleanTGSSHConns() {
 			sshConnsMu.Unlock()
 		}
 	}
+}
+
+// archiveThenTruncate copies src to dst and then truncates src. Copy failures
+// leave the source untouched so diagnostic output is never discarded.
+func archiveThenTruncate(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Truncate(src, 0)
 }

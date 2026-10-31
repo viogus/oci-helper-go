@@ -167,6 +167,8 @@ func (s *Server) handleVNCProxy(w http.ResponseWriter, r *http.Request) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer closeDone.Do(func() { close(done) })
+		defer recoverBackground("vnc-tcp-to-ws")
 		buf := make([]byte, 32*1024)
 		for {
 			n, readErr := vncTCP.Read(buf)
@@ -186,6 +188,8 @@ func (s *Server) handleVNCProxy(w http.ResponseWriter, r *http.Request) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer closeDone.Do(func() { close(done) })
+		defer recoverBackground("vnc-ws-to-tcp")
 		for {
 			wsConn.SetReadDeadline(time.Now().Add(60 * time.Second))
 			_, data, readErr := wsConn.ReadMessage()

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -1321,6 +1322,11 @@ func (c *Client) GetMetrics(ctx context.Context, compartmentID, instanceID strin
 		q := q
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[GetMetrics] %s panic: %v\n%s", q.name, r, debug.Stack())
+				}
+			}()
 
 			mv := MetricValue{Unit: q.unit}
 			req := monitoring.SummarizeMetricsDataRequest{

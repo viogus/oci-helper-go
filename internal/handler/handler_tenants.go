@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -29,6 +30,14 @@ var tenantInfoCache = struct {
 type tenantInfoCacheEntry struct {
 	data      map[string]interface{}
 	expiresAt time.Time
+}
+
+// invalidateTenantInfo drops the cached enriched tenant response after any
+// mutation that changes it (tenant fields, identity users, MFA, API keys).
+func invalidateTenantInfo(id int64) {
+	tenantInfoCache.Lock()
+	delete(tenantInfoCache.m, id)
+	tenantInfoCache.Unlock()
 }
 
 // tenantUserInfo is a lightweight user representation for the tenant info response.
@@ -204,12 +213,11 @@ func (s *Server) handleTenantByID(w http.ResponseWriter, r *http.Request) {
 		if req.NotifyDingtalk != nil {
 			s.store.SetConfig(fmt.Sprintf("tenant_ndtalk_%d", id), *req.NotifyDingtalk)
 		}
-		// Update tenant in DB
-		if _, err := s.store.DB().Exec(`UPDATE tenants SET name=?, region=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-			t.Name, t.Region, id); err != nil {
+		if err := s.store.UpdateTenantBasic(id, t.Name, t.Region); err != nil {
 			s.apiErr(w, r, "update tenant: ", err)
 			return
 		}
+		invalidateTenantInfo(id)
 		s.audit(id, "tenant:update", t.Name, r)
 		jsonOK(w, t)
 	case http.MethodGet:
@@ -224,6 +232,7 @@ func (s *Server) handleTenantByID(w http.ResponseWriter, r *http.Request) {
 			s.apiErr(w, r, "delete tenant: ", err)
 			return
 		}
+		invalidateTenantInfo(id)
 		s.audit(id, "tenant:delete", fmt.Sprintf("id=%d", id), r)
 		jsonOK(w, map[string]string{"status": "ok"})
 	default:
@@ -284,9 +293,17 @@ func (s *Server) handleTenantInfo(w http.ResponseWriter, r *http.Request) {
 
 	wg.Add(3)
 	// Goroutine 1: list region subscriptions.
+	// Each goroutine builds its own client: SetRegion/interceptor helpers mutate
+	// shared SDK state, so one client must not be used concurrently.
 	go func() {
 		defer wg.Done()
-		regions, err := client.ListRegionSubscriptions(r.Context())
+		defer recoverBackground("tenant-info-regions")
+		c, err := s.clientFor(t)
+		if err != nil {
+			log.Printf("[tenant-info] oci client for tenant %d: %v", id, err)
+			return
+		}
+		regions, err := c.ListRegionSubscriptions(r.Context())
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
@@ -302,7 +319,15 @@ func (s *Server) handleTenantInfo(w http.ResponseWriter, r *http.Request) {
 	// Goroutine 2: list identity users.
 	go func() {
 		defer wg.Done()
-		users, err := client.ListUsers(r.Context(), t.TenancyOCID)
+		defer recoverBackground("tenant-info-users")
+		c, err := s.clientFor(t)
+		if err != nil {
+			mu.Lock()
+			userErr = err
+			mu.Unlock()
+			return
+		}
+		users, err := c.ListUsers(r.Context(), t.TenancyOCID)
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
@@ -325,7 +350,15 @@ func (s *Server) handleTenantInfo(w http.ResponseWriter, r *http.Request) {
 	// Goroutine 3: subscription info via OSP Gateway.
 	go func() {
 		defer wg.Done()
-		sub, err := client.GetSubscriptionInfo(r.Context())
+		defer recoverBackground("tenant-info-subscription")
+		c, err := s.clientFor(t)
+		if err != nil {
+			mu.Lock()
+			subscriptionErr = err
+			mu.Unlock()
+			return
+		}
+		sub, err := c.GetSubscriptionInfo(r.Context())
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
@@ -545,6 +578,7 @@ func (s *Server) handleTenantUserDelete(w http.ResponseWriter, r *http.Request) 
 		s.apiErr(w, r, "delete user: ", err)
 		return
 	}
+	invalidateTenantInfo(id)
 	s.audit(id, "user:delete", body.UserID, r)
 	jsonOK(w, map[string]string{"status": "ok", "message": "User deleted"})
 }
@@ -578,6 +612,7 @@ func (s *Server) handleTenantUserResetPassword(w http.ResponseWriter, r *http.Re
 		if resp.Password != nil {
 			pw = *resp.Password
 		}
+		invalidateTenantInfo(id)
 		s.audit(id, "user:password:reset", body.UserID, r)
 		jsonOK(w, map[string]string{"status": "ok", "password": pw})
 		return
@@ -599,6 +634,7 @@ func (s *Server) handleTenantUserResetPassword(w http.ResponseWriter, r *http.Re
 				s.apiErr(w, r, "reset password via Identity Domain: ", domainErr)
 				return
 			}
+			invalidateTenantInfo(id)
 			s.audit(id, "user:password:reset:domain", body.UserID, r)
 			jsonOK(w, map[string]string{"status": "ok", "password": newPW})
 			return
@@ -647,6 +683,7 @@ func (s *Server) handleTenantUserUpdate(w http.ResponseWriter, r *http.Request) 
 		s.apiErr(w, r, "update user: ", err)
 		return
 	}
+	invalidateTenantInfo(id)
 	s.audit(id, "user:update", body.UserID, r)
 	jsonOK(w, user)
 }
@@ -689,6 +726,7 @@ func (s *Server) handleTenantMFAClear(w http.ResponseWriter, r *http.Request) {
 		}
 		deleted++
 	}
+	invalidateTenantInfo(id)
 	s.audit(id, "user:mfa:clear", body.UserID, r)
 	jsonOK(w, map[string]interface{}{"status": "ok", "deleted": deleted})
 }
@@ -731,6 +769,7 @@ func (s *Server) handleTenantAPIKeysClear(w http.ResponseWriter, r *http.Request
 		}
 		deleted++
 	}
+	invalidateTenantInfo(id)
 	s.audit(id, "user:apikeys:clear", body.UserID, r)
 	jsonOK(w, map[string]interface{}{"status": "ok", "deleted": deleted})
 }
@@ -769,6 +808,7 @@ func (s *Server) handleTenantPasswordPolicy(w http.ResponseWriter, r *http.Reque
 		s.apiErr(w, r, "save password policy: ", err)
 		return
 	}
+	invalidateTenantInfo(id)
 	jsonOK(w, map[string]interface{}{
 		"status":                 "ok",
 		"password_expires_after": body.PasswordExpiresAfter,
@@ -780,6 +820,11 @@ func (s *Server) handleTenantPasswordPolicy(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleTenantProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// Proxy configuration controls where OCI credentials are sent, so it is an
+	// admin-only setting even though the rest of /api/tenants is operator-level.
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	idStr := strings.TrimPrefix(r.URL.Path, "/api/tenants/")
@@ -806,12 +851,21 @@ func (s *Server) handleTenantProxy(w http.ResponseWriter, r *http.Request) {
 		s.apiErr(w, r, "invalid body: ", err)
 		return
 	}
+	proxyURL := strings.TrimSpace(req.ProxyURL)
+	if proxyURL != "" {
+		u, err := url.Parse(proxyURL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			jsonErr(w, "proxy_url must be an http(s) URL with a host")
+			return
+		}
+	}
 	configKey := fmt.Sprintf("tenant_proxy_%d", id)
-	if err := s.store.SetConfig(configKey, req.ProxyURL); err != nil {
+	if err := s.store.SetConfig(configKey, proxyURL); err != nil {
 		s.apiErr(w, r, "save proxy config: ", err)
 		return
 	}
-	s.audit(id, "tenant:proxy", req.ProxyURL, r)
+	invalidateTenantInfo(id)
+	s.audit(id, "tenant:proxy", proxyURL, r)
 	jsonOK(w, map[string]string{"status": "ok"})
 }
 

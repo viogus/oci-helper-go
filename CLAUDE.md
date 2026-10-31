@@ -115,4 +115,4 @@ API routes registered first in `routes()` (handler.go), then SPA catch-all. Nota
 
 ### Environment variables
 
-See README.md for full table. Key: `PORT` (8818), `OCI_USERNAME` (admin), `OCI_PASSWORD` (auto-generated if unset, printed to stderr), `OCI_DB_PATH` (`/app/oci-helper/oci-helper.db`), `OCI_KEYS_DIR` (`/app/oci-helper/keys`), `OCI_SECURE_COOKIES` (default true; only effective behind TLS/HTTPS proxy).
+See README.md for full table. Key: `PORT` (8818), `OCI_USERNAME` (admin), `OCI_PASSWORD` (auto-generated and saved to `.admin_password` if unset; reused on restart), `OCI_SESSION_KEY` (optional base64 32-byte session key), `OCI_DB_PATH` (`/app/oci-helper/oci-helper.db`), `OCI_KEYS_DIR` (`/app/oci-helper/keys`), `OCI_SECURE_COOKIES` (default true; only effective behind TLS/HTTPS proxy).

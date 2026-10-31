@@ -139,26 +139,18 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if action == "" {
-			// Prevent deleting the last admin user
-			users, _ := s.store.ListUsers()
-			adminCount := 0
-			for _, u := range users {
-				if u.Role == "admin" {
-					adminCount++
-				}
-			}
-			if adminCount <= 1 {
-				// Check if target user is an admin via stored list
-				for _, u := range users {
-					if u.ID == id && u.Role == "admin" {
-						jsonErr(w, "cannot delete the last admin user")
-						return
-					}
-				}
-			}
-			if err := s.store.DeleteUser(id); err != nil {
+			deleted, err := s.store.DeleteUserIfNotLastAdmin(id)
+			if err != nil {
 				s.apiErr(w, r, "delete user: ", err)
 				return
+			}
+			if !deleted {
+				// Distinguish "not found" (kept idempotent) from the last-admin
+				// guard so the UI can show a useful message.
+				if u, _ := s.store.GetUserByID(id); u != nil && u.Role == "admin" {
+					jsonErr(w, "cannot delete the last admin user")
+					return
+				}
 			}
 			s.audit(0, "user:delete", strconv.FormatInt(id, 10), r)
 			jsonOK(w, map[string]string{"status": "ok"})
@@ -201,7 +193,7 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 				jsonErr(w, "MFA not set up, call mfa/setup first")
 				return
 			}
-			if !auth.ValidateTOTP(u.MFASecret, req.Code) {
+			if !s.auth.ValidateTOTP("user:"+u.Username, u.MFASecret, req.Code) {
 				jsonErr(w, "invalid code")
 				return
 			}
@@ -226,7 +218,7 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 				jsonErr(w, "user not found")
 				return
 			}
-			if u.MFASecret == "" || !auth.ValidateTOTP(u.MFASecret, req.Code) {
+			if u.MFASecret == "" || !s.auth.ValidateTOTP("user:"+u.Username, u.MFASecret, req.Code) {
 				jsonErr(w, "valid TOTP code required to disable MFA")
 				return
 			}

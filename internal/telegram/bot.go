@@ -13,8 +13,9 @@ import (
 const apiURL = "https://api.telegram.org/bot"
 
 type Bot struct {
-	token  string
-	client *http.Client
+	token   string
+	baseURL string
+	client  *http.Client
 }
 
 // ── API types ────────────────────────────────────────────────────────
@@ -62,9 +63,16 @@ type InlineKeyboardMarkup struct {
 // ── Constructor ──────────────────────────────────────────────────────
 
 func New(token string) *Bot {
+	return NewWithBaseURL(token, apiURL)
+}
+
+// NewWithBaseURL creates a Bot against a custom API base URL. It exists so
+// tests can point the client at a local stub instead of api.telegram.org.
+func NewWithBaseURL(token, baseURL string) *Bot {
 	return &Bot{
-		token:  token,
-		client: &http.Client{Timeout: 30 * time.Second},
+		token:   token,
+		baseURL: baseURL,
+		client:  &http.Client{Timeout: 30 * time.Second},
 	}
 }
 
@@ -121,7 +129,7 @@ func (b *Bot) GetUpdates(offset int) ([]Update, error) {
 		OK     bool     `json:"ok"`
 		Result []Update `json:"result"`
 	}
-	url := fmt.Sprintf("%s%s/getUpdates?offset=%d&timeout=25", apiURL, b.token, offset)
+	url := fmt.Sprintf("%s%s/getUpdates?offset=%d&timeout=25", b.baseURL, b.token, offset)
 	if err := b.doGet(url, &result); err != nil {
 		return nil, err
 	}
@@ -160,7 +168,7 @@ func (b *Bot) call(method string, body map[string]interface{}, result interface{
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	url := fmt.Sprintf("%s%s/%s", apiURL, b.token, method)
+	url := fmt.Sprintf("%s%s/%s", b.baseURL, b.token, method)
 	resp, err := b.client.Post(url, "application/json", bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("post: %w", err)

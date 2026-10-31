@@ -352,6 +352,8 @@ func (s *Server) restoreDataCtx(ctx context.Context, password, data string) (int
 			_ = store.SetConfig("mfa_enabled", "false")
 		}
 	}
+	// Cached enriched tenant responses refer to the pre-restore rows.
+	s.clearTenantInfoCache()
 	// Restored config may enable MFA (or change the secret); refresh the
 	// in-memory cache so login enforcement matches the restored DB instead
 	// of the pre-restore state until restart.

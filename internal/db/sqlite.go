@@ -6,18 +6,26 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
 
 type Store struct {
 	db *sql.DB
-	// secretKey, when 32 bytes, encrypts sensitive columns at rest
-	// (create_tasks.root_password). Nil/empty disables at-rest encryption.
-	secretKey []byte
+	// secret state is shared by every WithContext copy (a pointer, not a value,
+	// so copying the Store does not copy a mutex or lose a rotated key).
+	secret *secretState
 	// ctx is optional and set via WithContext. It lets a request/operation
 	// cancel database work without changing every method signature.
 	ctx context.Context
+}
+
+// secretState holds the at-rest AES key. A pointer keeps WithContext copies
+// consistent and avoids copying a mutex.
+type secretState struct {
+	mu  sync.RWMutex
+	key []byte
 }
 
 // WithContext returns a shallow copy of the store whose queries use ctx. The
@@ -62,7 +70,7 @@ func New(path string) (*Store, error) {
 		db.SetMaxIdleConns(4)
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: db, secret: &secretState{}}
 	if err := s.migrate(); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}

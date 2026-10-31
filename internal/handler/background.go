@@ -187,6 +187,9 @@ func (s *Server) cleanTGSSHConns() {
 // archiveThenTruncate copies src to dst and then truncates src. Copy failures
 // leave the source untouched so diagnostic output is never discarded.
 func archiveThenTruncate(src, dst string) error {
+	if src == dst {
+		return fmt.Errorf("archive destination equals source")
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		if os.IsNotExist(err) {

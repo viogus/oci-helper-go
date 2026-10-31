@@ -126,10 +126,10 @@ func main() {
 	// shutdown goroutine signals shutdownDone so main does not return/close the
 	// store while it is still in progress.
 	shutdownDone := make(chan struct{})
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		defer close(shutdownDone)
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
 		log.Println("shutting down...")
 

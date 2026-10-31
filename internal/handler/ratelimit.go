@@ -125,14 +125,21 @@ func (rl *loginRateLimiter) stop() {
 }
 
 func extractIP(r *http.Request) string {
-	// Check X-Forwarded-For from trusted proxies first.
+	// Check X-Forwarded-For from trusted proxies first. Use the right-most
+	// valid address: with one reverse proxy in front, earlier entries are
+	// client-controlled and must not be trusted (otherwise a caller can spoof
+	// the first value and bypass login/IP rate limits).
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" && isTrustedProxy(r.RemoteAddr) {
 		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
+		if ip := strings.TrimSpace(parts[len(parts)-1]); net.ParseIP(ip) != nil {
+			return ip
+		}
 	}
 	// Fall back to X-Real-IP from trusted proxies.
 	if xri := r.Header.Get("X-Real-IP"); xri != "" && isTrustedProxy(r.RemoteAddr) {
-		return strings.TrimSpace(xri)
+		if ip := strings.TrimSpace(xri); net.ParseIP(ip) != nil {
+			return ip
+		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

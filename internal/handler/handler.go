@@ -94,6 +94,11 @@ type Server struct {
 	// notifyCh decouples notification network calls from API responses.
 	notifyCh chan notifyJob
 
+	// tenantInfoCache caches enriched tenant info responses for 10 minutes.
+	// Per-server so tests / multiple instances never share tenant data.
+	tenantInfoCache map[int64]tenantInfoCacheEntry
+	tenantInfoMu    sync.RWMutex
+
 	createTaskRunning sync.Map
 
 	// SSH private-key encryption key, loaded once per process and persisted
@@ -200,6 +205,7 @@ func New(cfg *config.Config, store *db.Store) *Server {
 		ipInfoCache:         make(map[string]geoEntry),
 		ipInfoLimiter:       newKeyedWindowLimiter(20, time.Minute),
 		notifyCh:            make(chan notifyJob, 128),
+		tenantInfoCache:     make(map[int64]tenantInfoCacheEntry),
 	}
 	s.auditCh = make(chan *db.AuditLog, 1000)
 	s.auditDone = make(chan struct{})

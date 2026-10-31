@@ -20,13 +20,6 @@ import (
 	ociclient "github.com/viogus/oci-helper-go/internal/oci"
 )
 
-// tenantInfoCache caches enriched tenant info responses for 10 minutes
-// to avoid repeated OCI API calls.
-var tenantInfoCache = struct {
-	sync.RWMutex
-	m map[int64]tenantInfoCacheEntry
-}{m: make(map[int64]tenantInfoCacheEntry)}
-
 type tenantInfoCacheEntry struct {
 	data      map[string]interface{}
 	expiresAt time.Time
@@ -34,10 +27,18 @@ type tenantInfoCacheEntry struct {
 
 // invalidateTenantInfo drops the cached enriched tenant response after any
 // mutation that changes it (tenant fields, identity users, MFA, API keys).
-func invalidateTenantInfo(id int64) {
-	tenantInfoCache.Lock()
-	delete(tenantInfoCache.m, id)
-	tenantInfoCache.Unlock()
+func (s *Server) invalidateTenantInfo(id int64) {
+	s.tenantInfoMu.Lock()
+	delete(s.tenantInfoCache, id)
+	s.tenantInfoMu.Unlock()
+}
+
+// clearTenantInfoCache drops every cached tenant response (used after a
+// restore, which replaces all tenant rows).
+func (s *Server) clearTenantInfoCache() {
+	s.tenantInfoMu.Lock()
+	s.tenantInfoCache = make(map[int64]tenantInfoCacheEntry)
+	s.tenantInfoMu.Unlock()
 }
 
 // tenantUserInfo is a lightweight user representation for the tenant info response.
@@ -225,7 +226,7 @@ func (s *Server) handleTenantByID(w http.ResponseWriter, r *http.Request) {
 			s.apiErr(w, r, "update tenant: ", err)
 			return
 		}
-		invalidateTenantInfo(id)
+		s.invalidateTenantInfo(id)
 		s.audit(id, "tenant:update", t.Name, r)
 		jsonOK(w, t)
 	case http.MethodGet:
@@ -240,7 +241,7 @@ func (s *Server) handleTenantByID(w http.ResponseWriter, r *http.Request) {
 			s.apiErr(w, r, "delete tenant: ", err)
 			return
 		}
-		invalidateTenantInfo(id)
+		s.invalidateTenantInfo(id)
 		s.audit(id, "tenant:delete", fmt.Sprintf("id=%d", id), r)
 		jsonOK(w, map[string]string{"status": "ok"})
 	default:
@@ -263,13 +264,13 @@ func (s *Server) handleTenantInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check in-memory cache (10-minute TTL).
-	tenantInfoCache.RLock()
-	if entry, ok := tenantInfoCache.m[id]; ok && time.Now().Before(entry.expiresAt) {
-		tenantInfoCache.RUnlock()
+	s.tenantInfoMu.RLock()
+	if entry, ok := s.tenantInfoCache[id]; ok && time.Now().Before(entry.expiresAt) {
+		s.tenantInfoMu.RUnlock()
 		jsonOK(w, entry.data)
 		return
 	}
-	tenantInfoCache.RUnlock()
+	s.tenantInfoMu.RUnlock()
 
 	t, err := s.store.GetTenant(id)
 	if err != nil {
@@ -469,12 +470,12 @@ func (s *Server) handleTenantInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Store in cache with 10-minute TTL.
-	tenantInfoCache.Lock()
-	tenantInfoCache.m[id] = tenantInfoCacheEntry{
+	s.tenantInfoMu.Lock()
+	s.tenantInfoCache[id] = tenantInfoCacheEntry{
 		data:      resp,
 		expiresAt: time.Now().Add(10 * time.Minute),
 	}
-	tenantInfoCache.Unlock()
+	s.tenantInfoMu.Unlock()
 
 	jsonOK(w, resp)
 }
@@ -586,7 +587,7 @@ func (s *Server) handleTenantUserDelete(w http.ResponseWriter, r *http.Request) 
 		s.apiErr(w, r, "delete user: ", err)
 		return
 	}
-	invalidateTenantInfo(id)
+	s.invalidateTenantInfo(id)
 	s.audit(id, "user:delete", body.UserID, r)
 	jsonOK(w, map[string]string{"status": "ok", "message": "User deleted"})
 }
@@ -620,7 +621,7 @@ func (s *Server) handleTenantUserResetPassword(w http.ResponseWriter, r *http.Re
 		if resp.Password != nil {
 			pw = *resp.Password
 		}
-		invalidateTenantInfo(id)
+		s.invalidateTenantInfo(id)
 		s.audit(id, "user:password:reset", body.UserID, r)
 		jsonOK(w, map[string]string{"status": "ok", "password": pw})
 		return
@@ -642,7 +643,7 @@ func (s *Server) handleTenantUserResetPassword(w http.ResponseWriter, r *http.Re
 				s.apiErr(w, r, "reset password via Identity Domain: ", domainErr)
 				return
 			}
-			invalidateTenantInfo(id)
+			s.invalidateTenantInfo(id)
 			s.audit(id, "user:password:reset:domain", body.UserID, r)
 			jsonOK(w, map[string]string{"status": "ok", "password": newPW})
 			return
@@ -691,7 +692,7 @@ func (s *Server) handleTenantUserUpdate(w http.ResponseWriter, r *http.Request) 
 		s.apiErr(w, r, "update user: ", err)
 		return
 	}
-	invalidateTenantInfo(id)
+	s.invalidateTenantInfo(id)
 	s.audit(id, "user:update", body.UserID, r)
 	jsonOK(w, user)
 }
@@ -734,7 +735,7 @@ func (s *Server) handleTenantMFAClear(w http.ResponseWriter, r *http.Request) {
 		}
 		deleted++
 	}
-	invalidateTenantInfo(id)
+	s.invalidateTenantInfo(id)
 	s.audit(id, "user:mfa:clear", body.UserID, r)
 	jsonOK(w, map[string]interface{}{"status": "ok", "deleted": deleted})
 }
@@ -777,7 +778,7 @@ func (s *Server) handleTenantAPIKeysClear(w http.ResponseWriter, r *http.Request
 		}
 		deleted++
 	}
-	invalidateTenantInfo(id)
+	s.invalidateTenantInfo(id)
 	s.audit(id, "user:apikeys:clear", body.UserID, r)
 	jsonOK(w, map[string]interface{}{"status": "ok", "deleted": deleted})
 }
@@ -816,7 +817,7 @@ func (s *Server) handleTenantPasswordPolicy(w http.ResponseWriter, r *http.Reque
 		s.apiErr(w, r, "save password policy: ", err)
 		return
 	}
-	invalidateTenantInfo(id)
+	s.invalidateTenantInfo(id)
 	jsonOK(w, map[string]interface{}{
 		"status":                 "ok",
 		"password_expires_after": body.PasswordExpiresAfter,
@@ -872,7 +873,7 @@ func (s *Server) handleTenantProxy(w http.ResponseWriter, r *http.Request) {
 		s.apiErr(w, r, "save proxy config: ", err)
 		return
 	}
-	invalidateTenantInfo(id)
+	s.invalidateTenantInfo(id)
 	s.audit(id, "tenant:proxy", proxyURL, r)
 	jsonOK(w, map[string]string{"status": "ok"})
 }

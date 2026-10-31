@@ -450,7 +450,7 @@ func (s *Server) connectViaConsoleProxy(ctx context.Context, tenant *db.Tenant, 
 	proxyConfig := &gossh.ClientConfig{
 		User:            proxyInfo.ProxyUser,
 		Auth:            []gossh.AuthMethod{gossh.PublicKeys(consoleSigner)},
-		HostKeyCallback: tofuHostKeyCallback("console|" + proxyInfo.ProxyHost),
+		HostKeyCallback: tofuHostKeyCallback(sshHostKeyID(inst, "console|"+proxyInfo.ProxyHost)),
 		Timeout:         15 * time.Second,
 	}
 

@@ -82,25 +82,31 @@ func (w *Worker) Shutdown() {
 	close(w.stop)
 
 	// Wait for the polling loop to exit first: after that, no goroutine can
-	// call taskWG.Add again, so taskWG.Wait is safe.
+	// call taskWG.Add again, so taskWG.Wait is safe. If the loop is stuck in a
+	// DB call, skip the taskWG wait (adding concurrently with Wait is invalid)
+	// and let the process exit; ResetRunningTasks below still makes the task
+	// resumable on the next start.
+	loopStopped := true
 	select {
 	case <-w.done:
 	case <-time.After(5 * time.Second):
+		loopStopped = false
 		log.Println("[worker] shutdown: timed out waiting for polling loop")
 	}
 
-	// Wait for task runners to observe w.stop. Bounded: a runner may be inside
-	// a long OCI call (up to a few minutes); process exit is still safe, and
-	// ResetRunningTasks below makes the task resumable on next start.
-	done := make(chan struct{})
-	go func() {
-		w.taskWG.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		log.Println("[worker] shutdown: timed out waiting for in-flight tasks")
+	if loopStopped {
+		// Wait for task runners to observe w.stop. Bounded: a runner may be
+		// inside a long OCI call; process exit is still safe.
+		done := make(chan struct{})
+		go func() {
+			w.taskWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			log.Println("[worker] shutdown: timed out waiting for in-flight tasks")
+		}
 	}
 
 	if n, err := w.store.ResetRunningTasks(); err != nil {

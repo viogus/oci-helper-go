@@ -61,7 +61,9 @@ func (s *Server) handleHostKeysReset(w http.ResponseWriter, r *http.Request) {
 			cleared = 1
 		}
 	case req.InstanceID != "":
-		prefix := req.InstanceID + "|"
+		// Instance lists use "tenantID:ocid"; host keys are keyed by the bare
+		// OCID, so accept both forms.
+		prefix := bareOCID(req.InstanceID) + "|"
 		for id := range knownHostKeys {
 			if strings.HasPrefix(id, prefix) {
 				delete(knownHostKeys, id)

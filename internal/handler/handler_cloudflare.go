@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -11,8 +12,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/oracle/oci-go-sdk/v65/core"
+
 	"github.com/viogus/oci-helper-go/internal/cloudflare"
 	"github.com/viogus/oci-helper-go/internal/db"
+	ociclient "github.com/viogus/oci-helper-go/internal/oci"
 )
 
 // --- cloudflare ---
@@ -892,6 +896,17 @@ func (s *Server) runDNSAutoSync() {
 		return
 	}
 
+	// Ask OCI for each instance's current public IP before reconciling. The
+	// stored instances.public_ip is only as fresh as the last full sync (it can
+	// be months old), and pointing records at it is what turns this loop into a
+	// "keep the wrong record alive" loop: it would enforce "record == row"
+	// instead of "record == reality", and restore a dead IP every time the
+	// record was deleted. Instances whose live IP cannot be read are dropped
+	// here so neither phase touches their DNS with a stale value.
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	instances = s.resolveLivePublicIPs(ctx, instances)
+	cancel()
+
 	// ── Phase 1: explicit per-instance bindings ───────────────────────
 	// Each binding carries its own CF config + zone, so reconciling it must
 	// not depend on the global dns_auto_sync_zone_id — otherwise bindings
@@ -948,6 +963,91 @@ func (s *Server) runDNSAutoSync() {
 	s.dnsSyncState.mu.Lock()
 	s.dnsSyncState.lastResults = results
 	s.dnsSyncState.mu.Unlock()
+}
+
+// resolveLivePublicIPs returns the instances with PublicIP replaced by the
+// address OCI reports for their VNIC right now.
+//
+// This is the input side of a DDNS loop, and getting it wrong is subtle: as long
+// as the loop compares a stored IP against another stored IP, a wrong row is not
+// merely stale, it is authoritative — the loop will faithfully recreate a dead
+// record after every deletion. Reading the live address makes staleness
+// impossible by construction, so no freshness threshold is needed.
+//
+// Instances whose live IP cannot be determined (OCI error, no VNIC, no public
+// IP) are omitted: not writing DNS is the only safe outcome there, and falling
+// back to the stored value would reinstate the very bug this fixes. The guard
+// therefore sits on the API call, not on the age of the data.
+func (s *Server) resolveLivePublicIPs(ctx context.Context, instances []db.Instance) []db.Instance {
+	tenants := make(map[int64]*db.Tenant)        // nil value = tenant unavailable
+	clients := make(map[int64]*ociclient.Client) // nil value = client unavailable
+	out := make([]db.Instance, 0, len(instances))
+
+	for _, inst := range instances {
+		tenant, ok := tenants[inst.TenantID]
+		if !ok {
+			t, err := s.store.GetTenant(inst.TenantID)
+			if err != nil || t == nil {
+				log.Printf("[dns-auto-sync] tenant %d unavailable, its instances skipped: %v", inst.TenantID, err)
+			}
+			tenant = t
+			tenants[inst.TenantID] = tenant
+		}
+		if tenant == nil {
+			continue
+		}
+
+		client, ok := clients[inst.TenantID]
+		if !ok {
+			c, err := s.clientFor(tenant)
+			if err != nil {
+				log.Printf("[dns-auto-sync] tenant %s oci client: %v", tenant.Name, err)
+			}
+			client = c
+			clients[inst.TenantID] = client
+		}
+		if client == nil {
+			continue
+		}
+
+		// Switching region does not touch the network (it only rewrites the
+		// SDK endpoints), but it is not safe against concurrent use of the same
+		// client — keep this loop sequential.
+		if inst.Region != "" {
+			client.SetRegion(inst.Region)
+		}
+
+		vnics, err := client.GetInstanceVNICs(ctx, tenant.TenancyOCID, bareOCID(inst.OCID))
+		live, ok := applyLivePublicIP(inst, vnics, err)
+		if !ok {
+			if err != nil {
+				log.Printf("[dns-auto-sync] %s: no live IP from OCI, record left untouched: %v", inst.Name, err)
+			} else {
+				log.Printf("[dns-auto-sync] %s: VNIC has no public IP, record left untouched", inst.Name)
+			}
+			continue
+		}
+		if live.PublicIP != inst.PublicIP {
+			log.Printf("[dns-auto-sync] %s: stored IP %q is outdated, OCI reports %s", inst.Name, inst.PublicIP, live.PublicIP)
+		}
+		out = append(out, live)
+	}
+	return out
+}
+
+// applyLivePublicIP overwrites inst.PublicIP with the address its VNIC holds
+// right now. ok is false when the reading cannot be trusted — the lookup failed
+// or the VNIC genuinely has no public IP — in which case the caller must leave
+// DNS alone rather than fall back to the stored instances.public_ip.
+func applyLivePublicIP(inst db.Instance, vnics []core.Vnic, err error) (db.Instance, bool) {
+	if err != nil || len(vnics) == 0 {
+		return inst, false
+	}
+	if vnics[0].PublicIp == nil || *vnics[0].PublicIp == "" {
+		return inst, false
+	}
+	inst.PublicIP = *vnics[0].PublicIp
+	return inst, true
 }
 
 // syncImplicitDNS reconciles instances without explicit bindings against the

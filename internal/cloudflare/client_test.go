@@ -1,7 +1,9 @@
 package cloudflare
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -282,6 +284,103 @@ func TestGetZoneAndUpdateDNSRecordIP(t *testing.T) {
 		}
 		if err := c.UpdateDNSRecordIP("zone-1", "vps1.example.com", "2.2.2.2"); err != nil {
 			t.Fatalf("expected FQDN fallback to succeed, got %v", err)
+		}
+	})
+}
+
+func TestClientHardening(t *testing.T) {
+	t.Run("escapes zone/record IDs and rejects empty IDs", func(t *testing.T) {
+		var gotPaths []string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPaths = append(gotPaths, r.URL.EscapedPath())
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"success":true,"result":[]}`))
+		}))
+		defer ts.Close()
+		c := NewWithBaseURL("tok", ts.URL)
+
+		if _, err := c.GetZone(""); err == nil {
+			t.Fatal("expected error for empty zone ID in GetZone")
+		}
+		if _, err := c.ListDNSRecords(""); err == nil {
+			t.Fatal("expected error for empty zone ID in ListDNSRecords")
+		}
+		if _, err := c.UpdateDNSRecord("z", "", DNSRecord{}); err == nil {
+			t.Fatal("expected error for empty record ID in UpdateDNSRecord")
+		}
+		if err := c.DeleteDNSRecord("z", ""); err == nil {
+			t.Fatal("expected error for empty record ID in DeleteDNSRecord")
+		}
+		_, _ = c.ListDNSRecords("a/b?c=1")
+		if len(gotPaths) != 1 || !strings.Contains(gotPaths[0], "a%2Fb%3Fc=1") {
+			t.Fatalf("expected escaped zone ID path, got %v", gotPaths)
+		}
+	})
+
+	t.Run("non-JSON HTTP 502 returns APIError", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html>502 Bad Gateway</html>"))
+		}))
+		defer ts.Close()
+		c := NewWithBaseURL("tok", ts.URL)
+
+		_, err := c.GetZone("zone-1")
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 APIError, got %T %v", err, err)
+		}
+		if !IsRetryable(err) {
+			t.Fatalf("502 should be retryable: %v", err)
+		}
+	})
+
+	t.Run("IsRetryable classifies errors properly", func(t *testing.T) {
+		if IsRetryable(nil) {
+			t.Fatal("nil must not be retryable")
+		}
+		if IsRetryable(context.Canceled) {
+			t.Fatal("context.Canceled must not be retryable")
+		}
+		for _, code := range []int{400, 403, 404} {
+			if IsRetryable(&APIError{StatusCode: code, Code: 81058, Message: "bad"}) {
+				t.Fatalf("HTTP %d must not be retryable", code)
+			}
+		}
+		for _, code := range []int{429, 500, 502, 503} {
+			if !IsRetryable(&APIError{StatusCode: code, Message: "transient"}) {
+				t.Fatalf("HTTP %d must be retryable", code)
+			}
+		}
+		if !IsRetryable(errors.New("dial tcp: i/o timeout")) {
+			t.Fatal("transport error should be retryable")
+		}
+	})
+
+	t.Run("WithContext cancels request", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer ts.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		c := NewWithBaseURL("tok", ts.URL).WithContext(ctx)
+		if _, err := c.GetZone("zone-1"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("UpdateDNSRecordIPWithZone skips GetZone", func(t *testing.T) {
+		f, ts := newFakeCFServer(t, "zone-1", "example.com", []DNSRecord{
+			{ID: "a-1", Type: "A", Name: "vps1.example.com", Content: "1.1.1.1", TTL: 120},
+		})
+		f.zoneFailCode = http.StatusForbidden // GetZone would fail if called
+		c := NewWithBaseURL("tok", ts.URL)
+		if err := c.UpdateDNSRecordIPWithZone("zone-1", "example.com", "vps1", "5.5.5.5"); err != nil {
+			t.Fatalf("UpdateDNSRecordIPWithZone: %v", err)
+		}
+		if f.records[0].Content != "5.5.5.5" {
+			t.Fatalf("record content = %q, want 5.5.5.5", f.records[0].Content)
 		}
 	})
 }

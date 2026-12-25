@@ -5,7 +5,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,23 +16,7 @@ import (
 var vncUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 32768,
-	CheckOrigin: func(r *http.Request) bool {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return true // same-origin requests, curl, wscat
-		}
-		if u, err := url.Parse(origin); err == nil && u.Host != "" {
-			origin = u.Host
-		}
-		host := r.Host
-		if h, _, err := net.SplitHostPort(origin); err == nil {
-			origin = h
-		}
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		return origin == host
-	},
+	CheckOrigin:     sameOriginWS,
 }
 
 // handleVNCProxy creates a WebSocket tunnel to an OCI VNC console connection.

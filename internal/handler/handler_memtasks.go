@@ -241,7 +241,8 @@ func (s *Server) runChangeIPAttempt(task *memTask) bool {
 	// (e.g. an extra region), so switch the client to the instance's region
 	// before calling OCI — ListVnicAttachments/GetVnic/PublicIp calls are
 	// region-scoped.
-	if inst, err := s.store.GetInstanceByID(task.InstanceID); err == nil && inst != nil && inst.Region != "" {
+	compID := compositeInstanceID(task.TenantID, task.InstanceID)
+	if inst, err := s.store.GetInstanceByID(compID); err == nil && inst != nil && inst.Region != "" {
 		client.SetRegion(inst.Region)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -250,7 +251,6 @@ func (s *Server) runChangeIPAttempt(task *memTask) bool {
 	if err != nil {
 		return false
 	}
-	compID := compositeInstanceID(task.TenantID, task.InstanceID)
 	log.Printf("[mem-task] change-ip done: %s -> %s", compID, newIP)
 	if err := s.store.UpdateInstancePublicIP(compID, newIP); err != nil {
 		log.Printf("[mem-task] change-ip update public_ip: %v", err)
@@ -332,8 +332,12 @@ func (s *Server) runUpdateCfgAttempt(task *memTask) bool {
 	if parseFail {
 		return false
 	}
+	compID := compositeInstanceID(task.TenantID, task.InstanceID)
+	if inst, err := s.store.GetInstanceByID(compID); err == nil && inst != nil && inst.Region != "" {
+		client.SetRegion(inst.Region)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	err = client.UpdateInstance(ctx, task.InstanceID, task.Shape, ocpu, mem)
+	err = client.UpdateInstance(ctx, bareOCID(task.InstanceID), task.Shape, ocpu, mem)
 	cancel()
 	if err != nil {
 		return false

@@ -3,7 +3,9 @@ package cloudflare
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,11 +15,44 @@ import (
 	"time"
 )
 
-const defaultBaseURL = "https://api.cloudflare.com/client/v4"
+const (
+	defaultBaseURL   = "https://api.cloudflare.com/client/v4"
+	maxResponseBytes = 10 << 20 // 10 MiB
+)
+
+type APIError struct {
+	StatusCode int
+	Code       int
+	Message    string
+}
+
+func (e *APIError) Error() string {
+	if e.Message != "" {
+		return "cloudflare: " + e.Message
+	}
+	if e.StatusCode > 0 {
+		return fmt.Sprintf("cloudflare: HTTP %d", e.StatusCode)
+	}
+	return "cloudflare: API error"
+}
+
+// IsRetryable reports whether err represents a transient failure (rate limit,
+// 5xx, or transport error) that is worth retrying.
+func IsRetryable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= 500
+	}
+	return true
+}
 
 type Client struct {
 	token   string
 	baseURL string
+	ctx     context.Context
 	client  *http.Client
 }
 
@@ -59,7 +94,20 @@ func NewWithBaseURL(token, baseURL string) *Client {
 	}
 }
 
+// WithContext returns a shallow copy of the client whose HTTP requests use ctx.
+func (c *Client) WithContext(ctx context.Context) *Client {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cp := *c
+	cp.ctx = ctx
+	return &cp
+}
+
 func (c *Client) GetZone(zoneID string) (*Zone, error) {
+	if zoneID == "" {
+		return nil, fmt.Errorf("cloudflare: zone ID required")
+	}
 	var resp apiResponse[Zone]
 	if err := c.do("GET", "/zones/"+url.PathEscape(zoneID), nil, &resp); err != nil {
 		return nil, err
@@ -105,11 +153,15 @@ func (c *Client) ListZones() ([]Zone, error) {
 }
 
 func (c *Client) ListDNSRecords(zoneID string) ([]DNSRecord, error) {
+	if zoneID == "" {
+		return nil, fmt.Errorf("cloudflare: zone ID required")
+	}
+	escapedZone := url.PathEscape(zoneID)
 	var all []DNSRecord
 	page := 1
 	for {
 		var resp apiResponse[[]DNSRecord]
-		path := "/zones/" + zoneID + "/dns_records?" + url.Values{"page": {strconv.Itoa(page)}, "per_page": {"100"}}.Encode()
+		path := "/zones/" + escapedZone + "/dns_records?" + url.Values{"page": {strconv.Itoa(page)}, "per_page": {"100"}}.Encode()
 		if err := c.do("GET", path, nil, &resp); err != nil {
 			return nil, err
 		}
@@ -123,40 +175,57 @@ func (c *Client) ListDNSRecords(zoneID string) ([]DNSRecord, error) {
 }
 
 func (c *Client) CreateDNSRecord(zoneID string, record DNSRecord) (*DNSRecord, error) {
+	if zoneID == "" {
+		return nil, fmt.Errorf("cloudflare: zone ID required")
+	}
 	var resp apiResponse[DNSRecord]
-	if err := c.do("POST", "/zones/"+zoneID+"/dns_records", record, &resp); err != nil {
+	if err := c.do("POST", "/zones/"+url.PathEscape(zoneID)+"/dns_records", record, &resp); err != nil {
 		return nil, err
 	}
 	return &resp.Result, nil
 }
 
 func (c *Client) UpdateDNSRecord(zoneID, recordID string, record DNSRecord) (*DNSRecord, error) {
+	if zoneID == "" || recordID == "" {
+		return nil, fmt.Errorf("cloudflare: zone ID and record ID required")
+	}
 	var resp apiResponse[DNSRecord]
-	if err := c.do("PATCH", "/zones/"+zoneID+"/dns_records/"+recordID, record, &resp); err != nil {
+	path := "/zones/" + url.PathEscape(zoneID) + "/dns_records/" + url.PathEscape(recordID)
+	if err := c.do("PATCH", path, record, &resp); err != nil {
 		return nil, err
 	}
 	return &resp.Result, nil
 }
 
 func (c *Client) DeleteDNSRecord(zoneID, recordID string) error {
+	if zoneID == "" || recordID == "" {
+		return fmt.Errorf("cloudflare: zone ID and record ID required")
+	}
 	var resp apiResponse[any]
-	return c.do("DELETE", "/zones/"+zoneID+"/dns_records/"+recordID, nil, &resp)
+	path := "/zones/" + url.PathEscape(zoneID) + "/dns_records/" + url.PathEscape(recordID)
+	return c.do("DELETE", path, nil, &resp)
 }
 
 func (c *Client) UpdateDNSRecordIP(zoneID, name, newIP string) error {
+	return c.UpdateDNSRecordIPWithZone(zoneID, "", name, newIP)
+}
+
+func (c *Client) UpdateDNSRecordIPWithZone(zoneID, zoneName, name, newIP string) error {
 	trimmed := strings.ToLower(strings.TrimRight(strings.TrimSpace(name), "."))
 	if trimmed == "" {
 		return fmt.Errorf("dns record name required")
 	}
-	zoneName := ""
-	if z, err := c.GetZone(zoneID); err != nil {
-		if trimmed == "@" || !strings.Contains(trimmed, ".") {
-			return fmt.Errorf("get zone %s: %w", zoneID, err)
+	zn := strings.ToLower(strings.TrimRight(strings.TrimSpace(zoneName), "."))
+	if zn == "" {
+		if z, err := c.GetZone(zoneID); err != nil {
+			if trimmed == "@" || !strings.Contains(trimmed, ".") {
+				return fmt.Errorf("get zone %s: %w", zoneID, err)
+			}
+		} else if z != nil {
+			zn = z.Name
 		}
-	} else if z != nil {
-		zoneName = z.Name
 	}
-	target := CanonicalDNSName(trimmed, zoneName)
+	target := CanonicalDNSName(trimmed, zn)
 
 	records, err := c.ListDNSRecords(zoneID)
 	if err != nil {
@@ -238,7 +307,11 @@ func (c *Client) do(method, path string, body interface{}, result interface{}) e
 	if base == "" {
 		base = defaultBaseURL
 	}
-	req, err := http.NewRequest(method, base+path, bytes.NewReader(bodyBytes))
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return fmt.Errorf("request: %w", err)
 	}
@@ -251,23 +324,37 @@ func (c *Client) do(method, path string, body interface{}, result interface{}) e
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("read: %w", err)
+	}
+	if len(raw) > maxResponseBytes {
+		return fmt.Errorf("cloudflare: response body exceeded %d bytes", maxResponseBytes)
 	}
 
 	// Check Cloudflare API success before returning typed result
 	var check struct {
 		Success bool `json:"success"`
 		Errors  []struct {
+			Code    int    `json:"code"`
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
 	if err := json.Unmarshal(raw, &check); err == nil && !check.Success {
 		if len(check.Errors) > 0 {
-			return fmt.Errorf("cloudflare: %s", check.Errors[0].Message)
+			return &APIError{
+				StatusCode: resp.StatusCode,
+				Code:       check.Errors[0].Code,
+				Message:    check.Errors[0].Message,
+			}
 		}
-		return fmt.Errorf("cloudflare: API error")
+		return &APIError{StatusCode: resp.StatusCode}
+	}
+	if resp.StatusCode >= 400 {
+		return &APIError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("HTTP %d", resp.StatusCode),
+		}
 	}
 
 	return json.Unmarshal(raw, result)

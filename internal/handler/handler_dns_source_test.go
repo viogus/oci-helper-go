@@ -32,6 +32,15 @@ func TestApplyLivePublicIP(t *testing.T) {
 			wantOK: true,
 		},
 		{
+			name: "secondary VNIC provides live IP when primary has none",
+			vnics: []core.Vnic{
+				{PrivateIp: common.String("10.0.0.2")},
+				{PublicIp: common.String("198.51.100.99")},
+			},
+			wantIP: "198.51.100.99",
+			wantOK: true,
+		},
+		{
 			name:   "OCI error yields no reading, never the stored value",
 			vnics:  nil,
 			err:    errors.New("oci: 404 NotAuthorizedOrNotFound"),

@@ -72,11 +72,19 @@ func (s *Store) DeleteTenantCascade(id int64) error {
 		return fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(s.qctx(), `DELETE FROM instances WHERE tenant_id=?`, id); err != nil {
-		return fmt.Errorf("delete instances: %w", err)
-	}
-	if _, err := tx.ExecContext(s.qctx(), `DELETE FROM create_tasks WHERE tenant_id=?`, id); err != nil {
-		return fmt.Errorf("delete create tasks: %w", err)
+	for _, tbl := range []string{
+		"instance_dns_bindings",
+		"instances",
+		"create_tasks",
+		"tasks",
+		"ip_data",
+		"ssh_keys",
+		"instance_plans",
+		"stock_alerts",
+	} {
+		if _, err := tx.ExecContext(s.qctx(), `DELETE FROM `+tbl+` WHERE tenant_id=?`, id); err != nil {
+			return fmt.Errorf("delete %s: %w", tbl, err)
+		}
 	}
 	if _, err := tx.ExecContext(s.qctx(), `DELETE FROM tenants WHERE id=?`, id); err != nil {
 		return fmt.Errorf("delete tenant: %w", err)
@@ -416,8 +424,16 @@ func (s *Store) CreateUserImportTx(tx *sql.Tx, username, passwordHash, role, mfa
 }
 
 func (s *Store) CreateCfCfgImportTx(tx *sql.Tx, c *CfCfg) error {
-	_, err := tx.ExecContext(s.qctx(), `INSERT INTO cf_configs (name, token, email, api_key, zone_id, enabled)
-		VALUES (?,?,?,?,?,?)`, c.Name, c.Token, c.Email, c.APIKey, c.ZoneID, c.Enabled)
+	encTok, err := s.encryptSecret(c.Token)
+	if err != nil {
+		return fmt.Errorf("encrypt cf token: %w", err)
+	}
+	encKey, err := s.encryptSecret(c.APIKey)
+	if err != nil {
+		return fmt.Errorf("encrypt cf api key: %w", err)
+	}
+	_, err = tx.ExecContext(s.qctx(), `INSERT INTO cf_configs (name, token, email, api_key, zone_id, enabled)
+		VALUES (?,?,?,?,?,?)`, c.Name, encTok, c.Email, encKey, c.ZoneID, c.Enabled)
 	return err
 }
 
@@ -830,6 +846,8 @@ func (s *Store) ListCfCfgs() ([]CfCfg, error) {
 		if err := rows.Scan(&c.ID, &c.Name, &c.Token, &c.Email, &c.APIKey, &c.ZoneID, &c.Enabled, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
+		c.Token = s.decryptSecret(c.Token)
+		c.APIKey = s.decryptSecret(c.APIKey)
 		list = append(list, c)
 	}
 	return list, rows.Err()
@@ -842,18 +860,39 @@ func (s *Store) GetCfCfg(id int64) (*CfCfg, error) {
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	return &c, err
+	if err != nil {
+		return nil, err
+	}
+	c.Token = s.decryptSecret(c.Token)
+	c.APIKey = s.decryptSecret(c.APIKey)
+	return &c, nil
 }
 
 func (s *Store) CreateCfCfg(c *CfCfg) error {
-	_, err := s.db.ExecContext(s.qctx(), `INSERT INTO cf_configs (name, token, email, api_key, zone_id, enabled) VALUES (?,?,?,?,?,?)`,
-		c.Name, c.Token, c.Email, c.APIKey, c.ZoneID, c.Enabled)
+	encTok, err := s.encryptSecret(c.Token)
+	if err != nil {
+		return fmt.Errorf("encrypt cf token: %w", err)
+	}
+	encKey, err := s.encryptSecret(c.APIKey)
+	if err != nil {
+		return fmt.Errorf("encrypt cf api key: %w", err)
+	}
+	_, err = s.db.ExecContext(s.qctx(), `INSERT INTO cf_configs (name, token, email, api_key, zone_id, enabled) VALUES (?,?,?,?,?,?)`,
+		c.Name, encTok, c.Email, encKey, c.ZoneID, c.Enabled)
 	return err
 }
 
 func (s *Store) UpdateCfCfg(c *CfCfg) error {
-	_, err := s.db.ExecContext(s.qctx(), `UPDATE cf_configs SET name=?, token=?, email=?, api_key=?, zone_id=?, enabled=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-		c.Name, c.Token, c.Email, c.APIKey, c.ZoneID, c.Enabled, c.ID)
+	encTok, err := s.encryptSecret(c.Token)
+	if err != nil {
+		return fmt.Errorf("encrypt cf token: %w", err)
+	}
+	encKey, err := s.encryptSecret(c.APIKey)
+	if err != nil {
+		return fmt.Errorf("encrypt cf api key: %w", err)
+	}
+	_, err = s.db.ExecContext(s.qctx(), `UPDATE cf_configs SET name=?, token=?, email=?, api_key=?, zone_id=?, enabled=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+		c.Name, encTok, c.Email, encKey, c.ZoneID, c.Enabled, c.ID)
 	return err
 }
 

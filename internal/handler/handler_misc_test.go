@@ -2,7 +2,9 @@ package handler
 
 import (
 	"net/http"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/viogus/oci-helper-go/internal/db"
 )
@@ -123,5 +125,56 @@ func TestHandleCaptchaSend_NoBot(t *testing.T) {
 	m := jsonMap(t, resp)
 	if m["error"] == nil {
 		t.Fatal("expected error for no notification channel")
+	}
+}
+
+func TestHandleCaptchaSend_RejectsUnconfiguredChatOrMismatch(t *testing.T) {
+	_, store, ts, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	setCfg(t, store, "telegram_token", "123:abc")
+	// Token set without telegram_chat_id -> 400 (channel incomplete).
+	resp := authedReq(t, ts, http.MethodPost, "/api/captcha/send", `{"recipient":"telegram","target":"999999"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("token without chat_id: got %d, want 400", resp.StatusCode)
+	}
+
+	// Configured chat_id -> mismatched target must be rejected with 403.
+	setCfg(t, store, "telegram_chat_id", "12345")
+	resp = authedReq(t, ts, http.MethodPost, "/api/captcha/send", `{"recipient":"telegram","target":"999999"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("mismatched telegram target: got %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestTerminateRejectsForgedCaptchaTarget(t *testing.T) {
+	_, store, ts, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	setCfg(t, store, "telegram_token", "123:abc")
+	setCfg(t, store, "telegram_chat_id", "12345")
+	tid := seedTenant(t, store)
+
+	// Even if a matching code somehow exists under an attacker-chosen target,
+	// terminate must reject it before reaching OCI.
+	captchaStoreMu.Lock()
+	captchaStore["attacker-chat"] = captchaEntry{Code: "654321", ExpiresAt: time.Now().Add(time.Minute)}
+	captchaStoreMu.Unlock()
+	defer func() {
+		captchaStoreMu.Lock()
+		delete(captchaStore, "attacker-chat")
+		captchaStoreMu.Unlock()
+	}()
+
+	body := `{"action":"terminate","tenantId":` + itoa(tid) + `,"captchaTarget":"attacker-chat","captchaCode":"654321"}`
+	resp := authedReq(t, ts, http.MethodPost, "/api/instances/"+itoa(tid)+":ocid1.inst.x", body)
+	m := jsonMap(t, resp)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("terminate with forged target: got %d (%v), want 400", resp.StatusCode, m)
+	}
+	if errMsg, _ := m["error"].(string); !strings.Contains(errMsg, "captcha") {
+		t.Fatalf("expected captcha error, got %v", m)
 	}
 }

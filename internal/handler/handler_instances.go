@@ -246,38 +246,44 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Action == "terminate" {
+		if !s.requireAdmin(w, r) {
+			return
+		}
+		// Java parity: termination is protected by a single-use captcha sent
+		// over the configured notification channel. Check authz and captcha
+		// before creating an OCI client so unauthorized callers cannot probe
+		// tenants or hit OCI credentials.
+		tgToken := strings.TrimSpace(mustConfig(s.store, "telegram_token"))
+		tgChatID := strings.TrimSpace(mustConfig(s.store, "telegram_chat_id"))
+		dtWebhook := strings.TrimSpace(mustConfig(s.store, "dingtalk_webhook"))
+		hasTelegram := tgToken != "" && tgChatID != ""
+		hasDingTalk := dtWebhook != ""
+		if hasTelegram || hasDingTalk {
+			target := strings.TrimSpace(req.CaptchaTarget)
+			if req.CaptchaCode == "" {
+				jsonErr(w, "captcha code required: request one via /api/captcha/send first")
+				return
+			}
+			validTarget := (hasTelegram && target == tgChatID) || (hasDingTalk && target == "dingtalk")
+			if !validTarget || !verifyCaptcha(target, req.CaptchaCode) {
+				jsonErr(w, "invalid or expired captcha code")
+				return
+			}
+		}
+	}
+
 	client, _, ok := s.clientForInstance(req.TenantID, instanceID, w)
 	if !ok {
 		return
 	}
-	if inst, err := s.store.GetInstanceByID(instanceID); err == nil && inst != nil && inst.Region != "" {
+	if inst, err := s.store.GetInstanceByID(compositeInstanceID(req.TenantID, instanceID)); err == nil && inst != nil && inst.Region != "" {
 		client.SetRegion(inst.Region)
 	}
 
 	ctx := r.Context()
 	switch req.Action {
 	case "terminate":
-		// Java parity: termination is protected by a single-use captcha sent
-		// over the configured notification channel. When a channel exists we
-		// require it; without any channel the captcha cannot be delivered, so
-		// the check is skipped (legacy/airgapped deployments).
-		hasChannel := false
-		if t, _ := s.store.GetConfig("telegram_token"); t != "" {
-			hasChannel = true
-		}
-		if d, _ := s.store.GetConfig("dingtalk_webhook"); d != "" {
-			hasChannel = true
-		}
-		if hasChannel {
-			if req.CaptchaCode == "" {
-				jsonErr(w, "captcha code required: request one via /api/captcha/send first")
-				return
-			}
-			if !verifyCaptcha(req.CaptchaTarget, req.CaptchaCode) {
-				jsonErr(w, "invalid or expired captcha code")
-				return
-			}
-		}
 		if err := client.TerminateInstance(ctx, bareOCID(instanceID), req.PreserveBootVolume, req.PreserveDataVolumes); err != nil {
 			s.apiErr(w, r, "terminate: ", err)
 			return
@@ -1259,7 +1265,8 @@ func (s *Server) handleAutoRescue(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	inst, err := s.store.GetInstanceByID(fmt.Sprintf("%d:%s", req.TenantID, req.InstanceID))
+	compID := compositeInstanceID(req.TenantID, req.InstanceID)
+	inst, err := s.store.GetInstanceByID(compID)
 	if err != nil || inst == nil {
 		jsonErr(w, "instance not found in DB — sync first")
 		return
@@ -1267,17 +1274,16 @@ func (s *Server) handleAutoRescue(w http.ResponseWriter, r *http.Request) {
 	// Run the full rescue sequence in a background goroutine so the HTTP call
 	// returns immediately, matching the Java original.
 	ocid := bareOCID(req.InstanceID)
-	instanceID := req.InstanceID
 	keepBackup := req.KeepBackupVolume
 
 	s.safeGo(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		s.runAutoRescue(ctx, req.TenantID, instanceID, ocid, client, keepBackup)
+		s.runAutoRescue(ctx, req.TenantID, compID, ocid, client, keepBackup)
 	})
 
-	s.audit(req.TenantID, "instance:auto-rescue:started", req.InstanceID, r)
-	jsonOK(w, map[string]interface{}{"status": "running", "instance_id": req.InstanceID})
+	s.audit(req.TenantID, "instance:auto-rescue:started", compID, r)
+	jsonOK(w, map[string]interface{}{"status": "running", "instance_id": compID})
 }
 
 func (s *Server) runAutoRescue(ctx context.Context, tenantID int64, instanceID, ocid string, client *ociclient.Client, keepBackup bool) {

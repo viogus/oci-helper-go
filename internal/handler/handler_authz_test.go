@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -56,6 +57,12 @@ func TestNonAdminDeniedSensitiveEndpoints(t *testing.T) {
 		{http.MethodPost, "/api/tenants/upload", ""},
 		{http.MethodGet, "/api/admin/hostkeys", ""},
 		{http.MethodPost, "/api/admin/hostkeys/reset", `{}`},
+		{http.MethodPost, "/api/cloudflare/cfgs", `{"name":"x"}`},
+		{http.MethodPost, "/api/cloudflare/bindings", `{"instanceId":"1:x","name":"a.example.com","zoneId":"z1"}`},
+		{http.MethodPost, "/api/cloudflare/oci-sync", `{"tenant_id":1,"zone_id":"z1","action":"update"}`},
+		{http.MethodPost, "/api/cloudflare/auto-sync/trigger", ""},
+		{http.MethodPost, "/api/cloudflare/update-ip", `{"zoneId":"z1","name":"a","newIp":"1.2.3.4"}`},
+		{http.MethodPost, "/api/instances/1:ocid", `{"action":"terminate","tenantId":1}`},
 	}
 	for _, ep := range endpoints {
 		resp := authedReqNoLogin(t, ts, ep.method, ep.path, ep.body, cookie)
@@ -170,5 +177,57 @@ func TestBuildTrustedProxies(t *testing.T) {
 	}
 	if isTrustedProxy("203.0.113.9:1") {
 		t.Error("203.0.113.9 must not be trusted")
+	}
+}
+
+func TestSameOriginWS(t *testing.T) {
+	cases := []struct {
+		name   string
+		origin string
+		host   string
+		want   bool
+	}{
+		{"empty origin allowed", "", "panel.example.com:8818", true},
+		{"exact match", "https://panel.example.com:8818", "panel.example.com:8818", true},
+		{"case insensitive", "https://PANEL.Example.COM", "panel.example.com", true},
+		{"different port rejected", "https://panel.example.com:9999", "panel.example.com:8818", false},
+		{"different host rejected", "https://evil.example.com", "panel.example.com", false},
+		{"malformed origin rejected", "://bad-origin", "panel.example.com", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/api/shell/ws", nil)
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if got := sameOriginWS(req); got != tc.want {
+				t.Fatalf("sameOriginWS(origin=%q, host=%q) = %v, want %v", tc.origin, tc.host, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfigPostRefreshesMFACache(t *testing.T) {
+	srv, _, ts, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	resp := authedReq(t, ts, http.MethodPost, "/api/config", `{"key":"mfa_secret","value":"JBSWY3DPEHPK3PXP"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set mfa_secret: %d", resp.StatusCode)
+	}
+	resp = authedReq(t, ts, http.MethodPost, "/api/config", `{"key":"mfa_enabled","value":"true"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set mfa_enabled: %d", resp.StatusCode)
+	}
+
+	srv.mfaCacheMu.RLock()
+	enabled := srv.mfaCache.enabled
+	secret := srv.mfaCache.secret
+	srv.mfaCacheMu.RUnlock()
+	if !enabled || secret != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("mfaCache not refreshed: enabled=%v secret=%q", enabled, secret)
 	}
 }

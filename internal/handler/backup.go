@@ -354,6 +354,8 @@ func (s *Server) restoreDataCtx(ctx context.Context, password, data string) (int
 	}
 	// Cached enriched tenant responses refer to the pre-restore rows.
 	s.clearTenantInfoCache()
+	// Drop cached zone names and recent IP overrides from before restore.
+	s.clearDNSCaches()
 	// Restored config may enable MFA (or change the secret); refresh the
 	// in-memory cache so login enforcement matches the restored DB instead
 	// of the pre-restore state until restart.

@@ -766,8 +766,54 @@ func (s *Server) handleCaptchaSend(w http.ResponseWriter, r *http.Request) {
 		s.apiErr(w, r, "invalid body: ", err)
 		return
 	}
-	if req.Recipient == "" || req.Target == "" {
-		jsonErr(w, "recipient and target required")
+	if req.Recipient == "" {
+		jsonErr(w, "recipient required")
+		return
+	}
+
+	// Resolve and enforce the server-configured destination before generating
+	// or storing a code so a caller cannot redirect a termination captcha to
+	// their own Telegram chat.
+	var (
+		storeKey string
+		send     func(string) error
+	)
+	reqTarget := strings.TrimSpace(req.Target)
+	switch req.Recipient {
+	case "telegram":
+		token := strings.TrimSpace(mustConfig(s.store, "telegram_token"))
+		configuredChatID := strings.TrimSpace(mustConfig(s.store, "telegram_chat_id"))
+		if token == "" || configuredChatID == "" {
+			jsonErr(w, "no notification channel configured")
+			return
+		}
+		if reqTarget != "" && reqTarget != configuredChatID {
+			jsonErrStatus(w, "captcha target does not match configured telegram_chat_id", http.StatusForbidden)
+			return
+		}
+		chatID, err := strconv.ParseInt(configuredChatID, 10, 64)
+		if err != nil {
+			s.apiErr(w, r, "invalid telegram chat_id: ", err)
+			return
+		}
+		bot := telegram.New(token)
+		storeKey = configuredChatID
+		send = func(msg string) error { return bot.SendMessage(chatID, msg) }
+	case "dingtalk":
+		webhookURL := strings.TrimSpace(mustConfig(s.store, "dingtalk_webhook"))
+		if webhookURL == "" {
+			jsonErr(w, "no notification channel configured")
+			return
+		}
+		if reqTarget != "" && reqTarget != "dingtalk" {
+			jsonErrStatus(w, "captcha target does not match dingtalk", http.StatusForbidden)
+			return
+		}
+		bot := dingtalk.New(webhookURL)
+		storeKey = "dingtalk"
+		send = func(msg string) error { return bot.SendText(msg) }
+	default:
+		jsonErr(w, "unknown recipient type: "+req.Recipient+". Use telegram or dingtalk")
 		return
 	}
 
@@ -780,50 +826,20 @@ func (s *Server) handleCaptchaSend(w http.ResponseWriter, r *http.Request) {
 		codeNum = n.Int64()
 	}
 	code := fmt.Sprintf("%06d", codeNum)
+	message := fmt.Sprintf("Your verification code is: %s (valid for 5 minutes)", code)
 
-	// Store in memory with 5-minute TTL
+	if err := send(message); err != nil {
+		s.apiErr(w, r, req.Recipient+" send: ", err)
+		return
+	}
+
+	// Store only after delivery succeeds (5-minute TTL).
 	captchaStoreMu.Lock()
-	captchaStore[req.Target] = captchaEntry{
+	captchaStore[storeKey] = captchaEntry{
 		Code:      code,
 		ExpiresAt: time.Now().Add(5 * time.Minute),
 	}
 	captchaStoreMu.Unlock()
-
-	message := fmt.Sprintf("Your verification code is: %s (valid for 5 minutes)", code)
-
-	switch req.Recipient {
-	case "telegram":
-		token, _ := s.store.GetConfig("telegram_token")
-		if token == "" {
-			jsonErr(w, "no notification channel configured")
-			return
-		}
-		bot := telegram.New(token)
-		// Parse target as chat ID (int64)
-		chatID, err := strconv.ParseInt(req.Target, 10, 64)
-		if err != nil {
-			s.apiErr(w, r, "invalid telegram chat_id: ", err)
-			return
-		}
-		if err := bot.SendMessage(chatID, message); err != nil {
-			s.apiErr(w, r, "telegram send: ", err)
-			return
-		}
-	case "dingtalk":
-		webhookURL, _ := s.store.GetConfig("dingtalk_webhook")
-		if webhookURL == "" {
-			jsonErr(w, "no notification channel configured")
-			return
-		}
-		bot := dingtalk.New(webhookURL)
-		if err := bot.SendText(message); err != nil {
-			s.apiErr(w, r, "dingtalk send: ", err)
-			return
-		}
-	default:
-		jsonErr(w, "unknown recipient type: "+req.Recipient+". Use telegram or dingtalk")
-		return
-	}
 
 	s.audit(0, "captcha:send", req.Recipient, r)
 	jsonOK(w, map[string]string{"status": "ok", "message": "captcha sent"})
@@ -867,7 +883,7 @@ func verifyCaptcha(target, code string) bool {
 	if time.Now().After(entry.ExpiresAt) {
 		return false
 	}
-	return entry.Code == code
+	return subtle.ConstantTimeCompare([]byte(entry.Code), []byte(code)) == 1
 }
 
 // ── Glance Cities (IP geolocation map data) ───────────────────────────────

@@ -545,3 +545,165 @@ func TestApplyRecentIPOverridesLocked(t *testing.T) {
 		t.Fatalf("inst-c IP = %q, want 3.3.3.3 (predated cycle)", byID["1:inst-c"])
 	}
 }
+
+func TestReconcileARecordMetadataAndRetryPolicy(t *testing.T) {
+	t.Run("updates TTL and Comment when IP is unchanged", func(t *testing.T) {
+		f, ts := newFakeCloudflareAPI(t, "zone-1", "example.com", []cloudflare.DNSRecord{
+			{ID: "a-1", Type: "A", Name: "vps.example.com", Content: "1.2.3.4", TTL: 120, Proxied: boolPtr(false), Comment: "old"},
+		})
+		cf := cloudflare.NewWithBaseURL("tok", ts.URL)
+
+		res, err := reconcileARecord(cf, "zone-1", f.records, aRecordDesired{
+			FQDN:    "vps.example.com",
+			IP:      "1.2.3.4",
+			Proxied: boolPtr(false),
+			TTL:     300,
+			Comment: "new-comment",
+			Retries: 2,
+		})
+		if err != nil || res.Action != "update" || f.patchCalls != 1 {
+			t.Fatalf("expected metadata PATCH update, got res=%+v err=%v patchCalls=%d", res, err, f.patchCalls)
+		}
+		if f.records[0].TTL != 300 || f.records[0].Comment != "new-comment" {
+			t.Fatalf("metadata not updated: %+v", f.records[0])
+		}
+	})
+
+	t.Run("does not retry permanent 400 error", func(t *testing.T) {
+		var attempts int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":9999,"message":"bad request"}]}`))
+		}))
+		defer ts.Close()
+		cf := cloudflare.NewWithBaseURL("tok", ts.URL)
+
+		_, err := reconcileARecord(cf, "zone-1", nil, aRecordDesired{
+			FQDN:    "vps.example.com",
+			IP:      "1.2.3.4",
+			TTL:     120,
+			Retries: 3,
+		})
+		if err == nil || attempts != 1 {
+			t.Fatalf("expected single attempt on 400, got attempts=%d err=%v", attempts, err)
+		}
+	})
+
+	t.Run("retries transient 502 on delete", func(t *testing.T) {
+		var delAttempts int
+		records := []cloudflare.DNSRecord{
+			{ID: "a-keep", Type: "A", Name: "vps.example.com", Content: "2.2.2.2", TTL: 120},
+			{ID: "a-dup", Type: "A", Name: "vps.example.com", Content: "1.1.1.1", TTL: 120},
+		}
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodDelete {
+				delAttempts++
+				if delAttempts == 1 {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = w.Write([]byte("<html>502</html>"))
+					return
+				}
+				_, _ = w.Write([]byte(`{"success":true,"result":{"id":"a-dup"}}`))
+				return
+			}
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}))
+		defer ts.Close()
+		cf := cloudflare.NewWithBaseURL("tok", ts.URL)
+
+		res, err := reconcileARecord(cf, "zone-1", records, aRecordDesired{
+			FQDN:    "vps.example.com",
+			IP:      "2.2.2.2",
+			TTL:     120,
+			Retries: 2,
+		})
+		if err != nil || delAttempts != 2 || res.Deleted != 1 {
+			t.Fatalf("expected retryable delete to succeed on attempt 2, got err=%v attempts=%d deleted=%d", err, delAttempts, res.Deleted)
+		}
+	})
+}
+
+func TestCloudflareUpdateIPAndOCISyncBatchAndClearCaches(t *testing.T) {
+	srv, store, ts, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	if err := store.SetConfig("cloudflare_token", "tok-global"); err != nil {
+		t.Fatalf("set token: %v", err)
+	}
+	tenantID := seedTenant(t, store)
+	inst1 := &db.Instance{ID: itoa(tenantID) + ":ocid1.i1", TenantID: tenantID, OCID: "ocid1.i1", Name: "vm1", PublicIP: "1.1.1.1"}
+	inst2 := &db.Instance{ID: itoa(tenantID) + ":ocid1.i2", TenantID: tenantID, OCID: "ocid1.i2", Name: "vm2", PublicIP: "2.2.2.2"}
+	if err := store.UpsertInstance(inst1); err != nil {
+		t.Fatalf("upsert inst1: %v", err)
+	}
+	if err := store.UpsertInstance(inst2); err != nil {
+		t.Fatalf("upsert inst2: %v", err)
+	}
+
+	var listCalls int
+	f, cfTS := newFakeCloudflareAPI(t, "zone-1", "example.com", []cloudflare.DNSRecord{
+		{ID: "a-1", Type: "A", Name: "vm1.example.com", Content: "9.9.9.1", TTL: 120},
+		{ID: "a-1-dup", Type: "A", Name: "vm1.example.com", Content: "9.9.9.9", TTL: 120},
+		{ID: "a-2", Type: "A", Name: "vm2.example.com", Content: "9.9.9.2", TTL: 120},
+	})
+	// Wrap the fake CF handler to count ListDNSRecords calls.
+	origHandler := cfTS.Config.Handler
+	cfTS.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/dns_records") {
+			listCalls++
+		}
+		origHandler.ServeHTTP(w, r)
+	})
+	srv.cfBaseURL = cfTS.URL
+
+	// Invalid zoneId rejected.
+	resp := authedReq(t, ts, http.MethodPost, "/api/cloudflare/update-ip", `{"zoneId":"bad/zone","name":"vm1","newIp":"3.3.3.3"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid zoneId update-ip: got %d, want 400", resp.StatusCode)
+	}
+
+	// update-ip resolves relative name and deduplicates.
+	resp = authedReq(t, ts, http.MethodPost, "/api/cloudflare/update-ip", `{"zoneId":"zone-1","name":"vm1","newIp":"3.3.3.3"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update-ip: got %d, want 200", resp.StatusCode)
+	}
+	if got := aRecordsFor(f, "vm1.example.com"); len(got) != 1 || got[0].Content != "3.3.3.3" {
+		t.Fatalf("after update-ip A records = %+v", got)
+	}
+
+	// oci-sync update fetches ListDNSRecords only once for both instances and updates dns_last_ip.
+	listCalls = 0
+	body := fmt.Sprintf(`{"tenant_id":%d,"zone_id":"zone-1","domain":"example.com","action":"update"}`, tenantID)
+	resp = authedReq(t, ts, http.MethodPost, "/api/cloudflare/oci-sync", body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("oci-sync update: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if listCalls != 1 {
+		t.Fatalf("expected 1 ListDNSRecords call for multi-instance oci-sync update, got %d", listCalls)
+	}
+	r1, _ := store.GetInstanceByID(inst1.ID)
+	r2, _ := store.GetInstanceByID(inst2.ID)
+	if r1.DNSLastIP != "1.1.1.1" || r2.DNSLastIP != "2.2.2.2" {
+		t.Fatalf("dns_last_ip not persisted: r1=%q r2=%q", r1.DNSLastIP, r2.DNSLastIP)
+	}
+
+	// clearDNSCaches empties both cached zone names and IP overrides.
+	srv.cacheZoneName("zone-1", "example.com")
+	srv.recordChangedIP(inst1.ID, "8.8.8.8")
+	srv.clearDNSCaches()
+	if z := srv.cachedZoneName("zone-1"); z != "" {
+		t.Fatalf("expected empty cached zone name after clearDNSCaches, got %q", z)
+	}
+	srv.dnsOpMu.Lock()
+	nOverrides := len(srv.dnsIPOverrides)
+	srv.dnsOpMu.Unlock()
+	if nOverrides != 0 {
+		t.Fatalf("expected 0 IP overrides after clearDNSCaches, got %d", nOverrides)
+	}
+}

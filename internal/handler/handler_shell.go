@@ -71,28 +71,24 @@ func sshHostKeyID(inst *db.Instance, host string) string {
 	return inst.ID + "|" + host
 }
 
+// sameOriginWS requires browser WebSocket upgrades to match the request host
+// (including port). Non-browser clients omitting Origin remain allowed.
+func sameOriginWS(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
 var shellUpgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return true // same-origin requests, curl, wscat
-		}
-		// Parse origin as URL to extract host:port (scheme breaks net.SplitHostPort)
-		if u, err := url.Parse(origin); err == nil && u.Host != "" {
-			origin = u.Host
-		}
-		// Allow same host (including port differences for dev)
-		host := r.Host
-		if h, _, err := net.SplitHostPort(origin); err == nil {
-			origin = h
-		}
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		return origin == host
-	},
+	CheckOrigin:     sameOriginWS,
 }
 
 // sshLoginUsers are the conventional SSH usernames tried in order when no

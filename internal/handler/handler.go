@@ -372,7 +372,7 @@ func (s *Server) clientForInstance(tenantID int64, instanceID string, w http.Res
 	if !ok {
 		return nil, nil, false
 	}
-	if inst, err := s.store.GetInstanceByID(instanceID); err == nil && inst != nil {
+	if inst, err := s.store.GetInstanceByID(compositeInstanceID(tenantID, instanceID)); err == nil && inst != nil {
 		// The instance DB key is "tenantID:ocid"; reject a mismatch instead of
 		// silently operating with the wrong tenant's client/region.
 		if inst.TenantID != 0 && inst.TenantID != tenantID {
@@ -477,7 +477,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/instances/disable-ipv6", s.withAuth(s.handleDisableIPv6))
 	s.mux.HandleFunc("/api/instances/network-status", s.withAuth(s.handleNetworkStatus))
 	s.mux.HandleFunc("/api/instances/update-name", s.withAuth(s.handleUpdateInstanceName))
-	s.mux.HandleFunc("/api/instances/change-ip", s.withAuth(s.handleChangeIP))
+	s.mux.HandleFunc("/api/instances/change-ip", s.withAuth(s.withLong(s.handleChangeIP)))
 	s.mux.HandleFunc("/api/instances/check-alive", s.withAuth(s.handleCheckAlive))
 	s.mux.HandleFunc("/api/instances/one-click-500m", s.withAuth(s.withLong(s.handleOneClick500M)))
 	s.mux.HandleFunc("/api/instances/one-click-close-500m", s.withAuth(s.withLong(s.handleOneClickClose500M)))
@@ -555,13 +555,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/instances/", s.withAuth(s.handleInstanceAction))
 	s.mux.HandleFunc("/api/shell/", s.withAuth(s.handleShell))
 	s.mux.HandleFunc("/api/cloudflare/auto-sync/status", s.withAuth(s.handleCloudflareAutoSyncStatus))
-	s.mux.HandleFunc("/api/cloudflare/auto-sync/trigger", s.withAuth(s.handleCloudflareAutoSyncTrigger))
+	s.mux.HandleFunc("/api/cloudflare/auto-sync/trigger", s.withAdmin(s.handleCloudflareAutoSyncTrigger))
 	s.mux.HandleFunc("/api/cloudflare/bindings", s.withAuth(s.handleDNSBindings))
 	s.mux.HandleFunc("/api/cloudflare/bindings/", s.withAuth(s.handleDNSBindingByID))
 	s.mux.HandleFunc("/api/cloudflare/", s.withAuth(s.handleCloudflare))
 	s.mux.HandleFunc("/api/cloudflare/cfgs", s.withAuth(s.handleCloudflareCfgs))
 	s.mux.HandleFunc("/api/cloudflare/cfgs/", s.withAuth(s.handleCloudflareCfgByID))
-	s.mux.HandleFunc("/api/cloudflare/oci-sync", s.withAuth(s.handleCloudflareOCISync))
+	s.mux.HandleFunc("/api/cloudflare/oci-sync", s.withAdmin(s.withLong(s.handleCloudflareOCISync)))
 	s.mux.HandleFunc("/api/public-ips/", s.withAuth(s.handlePublicIPByID))
 	s.mux.HandleFunc("/api/boot-volumes/", s.withAuth(s.handleBootVolumeByID))
 	s.mux.HandleFunc("/api/keys/", s.withAdmin(s.handleKeyByID))
@@ -1153,6 +1153,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.SetConfig(req.Key, req.Value); err != nil {
 			s.apiErr(w, r, "set config: ", err)
 			return
+		}
+		if req.Key == "mfa_enabled" || req.Key == "mfa_secret" {
+			s.refreshMFACache()
 		}
 		s.audit(0, "config:set", req.Key, r)
 		jsonOK(w, map[string]string{"status": "ok"})

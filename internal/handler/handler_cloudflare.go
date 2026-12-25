@@ -40,7 +40,7 @@ func (s *Server) handleCloudflare(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	cf := cloudflare.New(token)
+	cf := s.newCloudflareClient(token)
 
 	switch {
 	case path == "zones" && r.Method == http.MethodGet:
@@ -48,6 +48,9 @@ func (s *Server) handleCloudflare(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			s.apiErr(w, r, "list zones: ", err)
 			return
+		}
+		for _, z := range zones {
+			s.cacheZoneName(z.ID, z.Name)
 		}
 		jsonOK(w, zones)
 
@@ -498,7 +501,7 @@ func (s *Server) handleCloudflareOCISync(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	cf := cloudflare.New(token)
+	cf := s.newCloudflareClient(token)
 	tenant, err := s.store.GetTenant(req.TenantID)
 	if err != nil || tenant == nil {
 		jsonErr(w, "tenant not found")
@@ -510,10 +513,7 @@ func (s *Server) handleCloudflareOCISync(w http.ResponseWriter, r *http.Request)
 	if len(req.InstanceIDs) > 0 {
 		for _, id := range req.InstanceIDs {
 			// Support both bare OCIDs and composite IDs (tenantID:ocid).
-			lookupID := id
-			if !strings.Contains(id, ":") {
-				lookupID = fmt.Sprintf("%d:%s", req.TenantID, id)
-			}
+			lookupID := compositeInstanceID(req.TenantID, id)
 			inst, _ := s.store.GetInstanceByID(lookupID)
 			if inst != nil {
 				instances = append(instances, *inst)
@@ -529,6 +529,8 @@ func (s *Server) handleCloudflareOCISync(w http.ResponseWriter, r *http.Request)
 	}
 
 	results := make([]map[string]interface{}, 0, len(instances))
+	s.dnsOpMu.Lock()
+	defer s.dnsOpMu.Unlock()
 	for _, inst := range instances {
 		if inst.PublicIP == "" {
 			continue
@@ -547,32 +549,44 @@ func (s *Server) handleCloudflareOCISync(w http.ResponseWriter, r *http.Request)
 						})
 						continue
 					}
-					recs, err := bindingCF.ListDNSRecords(bZone)
-					if err != nil {
+					fqdn, zErr := s.resolveCanonicalDNSName(bindingCF, bZone, b.Name)
+					if zErr != nil {
 						results = append(results, map[string]interface{}{
-							"instance": inst.Name, "dns": b.Name, "action": "error", "error": err.Error(),
+							"instance": inst.Name, "dns": b.Name, "action": "error", "error": zErr.Error(),
 						})
 						continue
 					}
-					found := false
+					recs, err := bindingCF.ListDNSRecords(bZone)
+					if err != nil {
+						results = append(results, map[string]interface{}{
+							"instance": inst.Name, "dns": fqdn, "action": "error", "error": err.Error(),
+						})
+						continue
+					}
+					deleted := 0
+					var firstErr error
 					for _, rec := range recs {
-						if strings.EqualFold(strings.TrimRight(rec.Name, "."), strings.TrimRight(b.Name, ".")) && rec.Type == "A" {
+						if normalizeDNSName(rec.Name) == fqdn && strings.EqualFold(rec.Type, "A") {
 							if err := bindingCF.DeleteDNSRecord(bZone, rec.ID); err != nil {
-								results = append(results, map[string]interface{}{
-									"instance": inst.Name, "dns": b.Name, "action": "error", "error": err.Error(),
-								})
+								if firstErr == nil {
+									firstErr = err
+								}
 							} else {
-								results = append(results, map[string]interface{}{
-									"instance": inst.Name, "dns": b.Name, "action": "remove", "ip": inst.PublicIP,
-								})
+								deleted++
 							}
-							found = true
-							break
 						}
 					}
-					if !found {
+					if firstErr != nil {
 						results = append(results, map[string]interface{}{
-							"instance": inst.Name, "dns": b.Name, "action": "skip", "reason": "no matching record found",
+							"instance": inst.Name, "dns": fqdn, "action": "error", "error": firstErr.Error(), "deleted": deleted,
+						})
+					} else if deleted == 0 {
+						results = append(results, map[string]interface{}{
+							"instance": inst.Name, "dns": fqdn, "action": "skip", "reason": "no matching record found",
+						})
+					} else {
+						results = append(results, map[string]interface{}{
+							"instance": inst.Name, "dns": fqdn, "action": "remove", "ip": inst.PublicIP, "deleted": deleted,
 						})
 					}
 					continue
@@ -586,42 +600,64 @@ func (s *Server) handleCloudflareOCISync(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 
-		dnsName := inst.Name
-		if req.Domain != "" {
-			dnsName = inst.Name + "." + req.Domain
+		rawName := buildImplicitDNSName(inst.Name, req.Domain)
+		fqdn, zErr := s.resolveCanonicalDNSName(cf, req.ZoneID, rawName)
+		if zErr != nil {
+			results = append(results, map[string]interface{}{
+				"instance": inst.Name,
+				"ip":       inst.PublicIP,
+				"dns":      rawName,
+				"action":   "error",
+				"error":    zErr.Error(),
+			})
+			continue
 		}
 
 		switch req.Action {
 		case "add":
-			// Check existing records to avoid duplicates
-			existing, _ := cf.ListDNSRecords(req.ZoneID)
-			dup := false
-			for _, r := range existing {
-				if strings.EqualFold(strings.TrimRight(r.Name, "."), strings.TrimRight(dnsName, ".")) {
-					results = append(results, map[string]interface{}{
-						"instance": inst.Name,
-						"ip":       inst.PublicIP,
-						"dns":      dnsName,
-						"action":   "skip",
-						"reason":   "record already exists",
-					})
-					dup = true
-					break
-				}
-			}
-			if dup {
+			// Check existing A records (and CNAME conflicts) to avoid duplicates.
+			existing, err := cf.ListDNSRecords(req.ZoneID)
+			if err != nil {
+				results = append(results, map[string]interface{}{
+					"instance": inst.Name,
+					"ip":       inst.PublicIP,
+					"dns":      fqdn,
+					"action":   "error",
+					"error":    err.Error(),
+				})
 				continue
 			}
-			_, err := cf.CreateDNSRecord(req.ZoneID, cloudflare.DNSRecord{
+			aRecords, conflict := findARecordTargets(existing, fqdn)
+			if conflict != "" {
+				results = append(results, map[string]interface{}{
+					"instance": inst.Name,
+					"ip":       inst.PublicIP,
+					"dns":      fqdn,
+					"action":   "error",
+					"error":    fmt.Sprintf("conflicting %s record already exists for %s", conflict, fqdn),
+				})
+				continue
+			}
+			if len(aRecords) > 0 {
+				results = append(results, map[string]interface{}{
+					"instance": inst.Name,
+					"ip":       inst.PublicIP,
+					"dns":      fqdn,
+					"action":   "skip",
+					"reason":   "record already exists",
+				})
+				continue
+			}
+			_, err = cf.CreateDNSRecord(req.ZoneID, cloudflare.DNSRecord{
 				Type:    "A",
-				Name:    dnsName,
+				Name:    fqdn,
 				Content: inst.PublicIP,
 				TTL:     120,
 			})
 			results = append(results, map[string]interface{}{
 				"instance": inst.Name,
 				"ip":       inst.PublicIP,
-				"dns":      dnsName,
+				"dns":      fqdn,
 				"action":   "add",
 				"error":    errStr(err),
 			})
@@ -635,44 +671,59 @@ func (s *Server) handleCloudflareOCISync(w http.ResponseWriter, r *http.Request)
 				})
 				continue
 			}
-			found := false
+			deleted := 0
+			var firstErr error
 			for _, rec := range records {
-				if strings.EqualFold(strings.TrimRight(rec.Name, "."), strings.TrimRight(dnsName, ".")) {
-					err := cf.DeleteDNSRecord(req.ZoneID, rec.ID)
-					results = append(results, map[string]interface{}{
-						"instance": inst.Name,
-						"ip":       inst.PublicIP,
-						"dns":      rec.Name,
-						"action":   "remove",
-						"error":    errStr(err),
-					})
-					found = true
-					break // only delete first matching record
+				if normalizeDNSName(rec.Name) == fqdn && strings.EqualFold(rec.Type, "A") {
+					if err := cf.DeleteDNSRecord(req.ZoneID, rec.ID); err != nil {
+						if firstErr == nil {
+							firstErr = err
+						}
+					} else {
+						deleted++
+					}
 				}
 			}
-			if !found {
+			if firstErr != nil {
 				results = append(results, map[string]interface{}{
 					"instance": inst.Name,
 					"ip":       inst.PublicIP,
-					"dns":      dnsName,
+					"dns":      fqdn,
+					"action":   "remove",
+					"deleted":  deleted,
+					"error":    firstErr.Error(),
+				})
+			} else if deleted == 0 {
+				results = append(results, map[string]interface{}{
+					"instance": inst.Name,
+					"ip":       inst.PublicIP,
+					"dns":      fqdn,
 					"action":   "skip",
 					"reason":   "no matching record found",
+				})
+			} else {
+				results = append(results, map[string]interface{}{
+					"instance": inst.Name,
+					"ip":       inst.PublicIP,
+					"dns":      fqdn,
+					"action":   "remove",
+					"deleted":  deleted,
 				})
 			}
 
 		case "update":
-			if err := cf.UpdateDNSRecordIP(req.ZoneID, dnsName, inst.PublicIP); err != nil {
+			if err := cf.UpdateDNSRecordIP(req.ZoneID, fqdn, inst.PublicIP); err != nil {
 				results = append(results, map[string]interface{}{
 					"instance": inst.Name,
 					"ip":       inst.PublicIP,
-					"dns":      dnsName,
+					"dns":      fqdn,
 					"error":    err.Error(),
 				})
 			} else {
 				results = append(results, map[string]interface{}{
 					"instance": inst.Name,
 					"ip":       inst.PublicIP,
-					"dns":      dnsName,
+					"dns":      fqdn,
 					"action":   "update",
 				})
 			}
@@ -723,6 +774,157 @@ func errStr(err error) string {
 	return err.Error()
 }
 
+type dnsIPOverride struct {
+	ip string
+	at time.Time
+}
+
+func normalizeDNSName(s string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(s), "."))
+}
+
+func buildImplicitDNSName(instName, domain string) string {
+	name := strings.TrimSpace(instName)
+	dom := strings.TrimSpace(domain)
+	if dom == "" {
+		return name
+	}
+	if name == "@" {
+		return dom
+	}
+	return name + "." + dom
+}
+
+func compositeInstanceID(tenantID int64, instanceID string) string {
+	if instanceID != "" && !strings.Contains(instanceID, ":") && tenantID > 0 {
+		return fmt.Sprintf("%d:%s", tenantID, instanceID)
+	}
+	return instanceID
+}
+
+func (s *Server) newCloudflareClient(token string) *cloudflare.Client {
+	return cloudflare.NewWithBaseURL(token, s.cfBaseURL)
+}
+
+func (s *Server) cachedZoneName(zoneID string) string {
+	if zoneID == "" {
+		return ""
+	}
+	s.cfZoneNamesMu.RLock()
+	defer s.cfZoneNamesMu.RUnlock()
+	if s.cfZoneNames == nil {
+		return ""
+	}
+	return s.cfZoneNames[zoneID]
+}
+
+func (s *Server) cacheZoneName(zoneID, zoneName string) {
+	if zoneID == "" {
+		return
+	}
+	norm := normalizeDNSName(zoneName)
+	if norm == "" {
+		return
+	}
+	s.cfZoneNamesMu.Lock()
+	if s.cfZoneNames == nil {
+		s.cfZoneNames = make(map[string]string)
+	}
+	s.cfZoneNames[zoneID] = norm
+	s.cfZoneNamesMu.Unlock()
+}
+
+func (s *Server) resolveCanonicalDNSName(cf *cloudflare.Client, zoneID, name string) (string, error) {
+	trimmed := normalizeDNSName(name)
+	if trimmed == "" {
+		return "", fmt.Errorf("dns record name required")
+	}
+	zoneName := s.cachedZoneName(zoneID)
+	if zoneName == "" && zoneID != "" {
+		z, err := cf.GetZone(zoneID)
+		if err != nil {
+			if trimmed == "@" || !strings.Contains(trimmed, ".") {
+				return "", fmt.Errorf("resolve zone %s for %q: %w", zoneID, name, err)
+			}
+			log.Printf("[cloudflare] get zone %s failed for %q, falling back to literal name: %v", zoneID, name, err)
+		} else if z != nil && z.Name != "" {
+			zoneName = normalizeDNSName(z.Name)
+			s.cacheZoneName(zoneID, zoneName)
+		}
+	}
+	return cloudflare.CanonicalDNSName(trimmed, zoneName), nil
+}
+
+const dnsIPOverrideTTL = 5 * time.Minute
+
+func (s *Server) recordChangedIP(instanceID, newIP string) {
+	if instanceID == "" || newIP == "" {
+		return
+	}
+	now := time.Now()
+	s.dnsOpMu.Lock()
+	if s.dnsIPOverrides == nil {
+		s.dnsIPOverrides = make(map[string]dnsIPOverride)
+	}
+	for id, ov := range s.dnsIPOverrides {
+		if now.Sub(ov.at) > dnsIPOverrideTTL {
+			delete(s.dnsIPOverrides, id)
+		}
+	}
+	s.dnsIPOverrides[instanceID] = dnsIPOverride{ip: newIP, at: now}
+	s.dnsOpMu.Unlock()
+}
+
+// applyRecentIPOverridesLocked overlays any ChangeInstanceIP result recorded
+// at or after cycleStartedAt onto the resolved live instance list so an
+// in-flight auto-sync cycle cannot revert DNS to a pre-swap IP.
+// Caller must hold s.dnsOpMu.
+func (s *Server) applyRecentIPOverridesLocked(allInstances, resolved []db.Instance, cycleStartedAt time.Time) []db.Instance {
+	if len(s.dnsIPOverrides) == 0 {
+		return resolved
+	}
+	now := time.Now()
+	for id, ov := range s.dnsIPOverrides {
+		if now.Sub(ov.at) > dnsIPOverrideTTL {
+			delete(s.dnsIPOverrides, id)
+		}
+	}
+	if len(s.dnsIPOverrides) == 0 {
+		return resolved
+	}
+
+	out := make([]db.Instance, len(resolved))
+	copy(out, resolved)
+	seen := make(map[string]bool, len(out))
+	for i := range out {
+		seen[out[i].ID] = true
+		if ov, ok := s.dnsIPOverrides[out[i].ID]; ok && !ov.at.Before(cycleStartedAt) {
+			out[i].PublicIP = ov.ip
+		}
+	}
+	for _, inst := range allInstances {
+		if seen[inst.ID] {
+			continue
+		}
+		if ov, ok := s.dnsIPOverrides[inst.ID]; ok && !ov.at.Before(cycleStartedAt) {
+			inst.PublicIP = ov.ip
+			out = append(out, inst)
+			seen[inst.ID] = true
+		}
+	}
+	return out
+}
+
+func (s *Server) triggerDNSAutoSync() {
+	if s.dnsAutoSyncTrigger == nil {
+		return
+	}
+	select {
+	case s.dnsAutoSyncTrigger <- struct{}{}:
+	default:
+	}
+}
+
 // updateCfDNSAfterChangeIP mirrors the Java change-IP flow's optional
 // Cloudflare DNS update. If the instance has one or more explicit DNS
 // bindings, it updates each of them to point at the new public IP. Otherwise
@@ -730,21 +932,29 @@ func errStr(err error) string {
 // argument wins, and when it is empty the CfCfg name is used as the suffix
 // (legacy behaviour — the config name doubled as the domain).
 func (s *Server) updateCfDNSAfterChangeIP(tenantID, cfgID int64, instanceID, prefix, domain, newIP string, proxied *bool, ttl int, remark string) error {
+	s.dnsOpMu.Lock()
+	defer s.dnsOpMu.Unlock()
+
+	compID := compositeInstanceID(tenantID, instanceID)
+
 	// Prefer explicit per-instance bindings, if any.
-	if instanceID != "" {
-		bindings, _ := s.instanceBindings(instanceID)
+	if compID != "" {
+		bindings, _ := s.instanceBindings(compID)
 		if len(bindings) > 0 {
 			var lastErr error
 			for _, b := range bindings {
-				inst := db.Instance{ID: instanceID, Name: prefix, PublicIP: newIP}
+				inst := db.Instance{ID: compID, Name: prefix, PublicIP: newIP}
 				entry := s.syncBindingToDNS(inst, b)
 				if entry["error"] != nil {
-					lastErr = fmt.Errorf("update %s -> %s: %v", instanceID, b.Name, entry["error"])
-					log.Printf("[change-ip] binding %s -> %s: %v", instanceID, b.Name, entry["error"])
+					lastErr = fmt.Errorf("update %s -> %s: %v", compID, b.Name, entry["error"])
+					log.Printf("[change-ip] binding %s -> %s: %v", compID, b.Name, entry["error"])
 				}
 			}
 			if lastErr != nil {
 				return lastErr
+			}
+			if err := s.store.UpdateInstanceDNSIP(compID, newIP); err != nil {
+				log.Printf("[change-ip] save last IP for %s: %v", compID, err)
 			}
 			return nil
 		}
@@ -754,39 +964,47 @@ func (s *Server) updateCfDNSAfterChangeIP(tenantID, cfgID int64, instanceID, pre
 	if err != nil || cfg == nil || cfg.Token == "" {
 		return fmt.Errorf("cloudflare config not found")
 	}
-	if prefix == "" || cfg.ZoneID == "" {
+	trimmedPrefix := strings.TrimSpace(prefix)
+	if trimmedPrefix == "" || cfg.ZoneID == "" {
 		return fmt.Errorf("domain prefix and zone required")
 	}
-	suffix := domain
-	if suffix == "" {
-		suffix = cfg.Name // legacy: config name doubles as the domain suffix
+	rawName := trimmedPrefix
+	if trimmedPrefix == "@" {
+		if strings.TrimSpace(domain) != "" {
+			rawName = strings.TrimSpace(domain)
+		}
+	} else {
+		suffix := strings.TrimSpace(domain)
+		if suffix == "" {
+			suffix = cfg.Name // legacy: config name doubles as the domain suffix
+		}
+		if suffix != "" {
+			rawName = trimmedPrefix + "." + suffix
+		}
 	}
-	dnsName := prefix + "." + suffix
-	cf := cloudflare.New(cfg.Token)
+
+	cf := s.newCloudflareClient(cfg.Token)
+	fqdn, err := s.resolveCanonicalDNSName(cf, cfg.ZoneID, rawName)
+	if err != nil {
+		return err
+	}
 	records, err := cf.ListDNSRecords(cfg.ZoneID)
 	if err != nil {
 		return err
 	}
-	for _, rec := range records {
-		if strings.EqualFold(strings.TrimRight(rec.Name, "."), strings.TrimRight(dnsName, ".")) {
-			if err := cf.DeleteDNSRecord(cfg.ZoneID, rec.ID); err != nil {
-				return err
-			}
-			break
-		}
-	}
-	record := cloudflare.DNSRecord{
-		Type:    "A",
-		Name:    dnsName,
-		Content: newIP,
+	_, err = reconcileARecord(cf, cfg.ZoneID, records, aRecordDesired{
+		FQDN:    fqdn,
+		IP:      newIP,
 		Proxied: proxied,
 		TTL:     ttl,
 		Comment: remark,
+		Retries: 2,
+	})
+	if err == nil && compID != "" {
+		if serr := s.store.UpdateInstanceDNSIP(compID, newIP); serr != nil {
+			log.Printf("[change-ip] save last IP for %s: %v", compID, serr)
+		}
 	}
-	if record.TTL == 0 {
-		record.TTL = 120
-	}
-	_, err = cf.CreateDNSRecord(cfg.ZoneID, record)
 	return err
 }
 
@@ -815,7 +1033,7 @@ func (s *Server) cloudflareClientFor(cfgID int64, fallbackZone string) (*cloudfl
 	if zone == "" && cfg != nil {
 		zone = cfg.ZoneID
 	}
-	return cloudflare.New(token), zone, nil
+	return s.newCloudflareClient(token), zone, nil
 }
 
 // instanceBindings returns bindings for an instance (only enabled ones),
@@ -903,16 +1121,11 @@ func (s *Server) runDNSAutoSync() {
 	// instead of "record == reality", and restore a dead IP every time the
 	// record was deleted. Instances whose live IP cannot be read are dropped
 	// here so neither phase touches their DNS with a stale value.
+	allInstances := instances
+	cycleStartedAt := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	instances = s.resolveLivePublicIPs(ctx, instances)
+	resolved := s.resolveLivePublicIPs(ctx, allInstances)
 	cancel()
-
-	// ── Phase 1: explicit per-instance bindings ───────────────────────
-	// Each binding carries its own CF config + zone, so reconciling it must
-	// not depend on the global dns_auto_sync_zone_id — otherwise bindings
-	// are silently never created when that global zone is left unset.
-	phase1Results := s.reconcileExplicitBindings(instances)
-	results := append([]map[string]interface{}{}, phase1Results...)
 
 	zoneID, _ := s.store.GetConfig("dns_auto_sync_zone_id")
 	domain, _ := s.store.GetConfig("dns_auto_sync_domain")
@@ -931,14 +1144,28 @@ func (s *Server) runDNSAutoSync() {
 		zoneID = autoCfg.ZoneID
 	}
 
-	// ── Phase 2: implicit "instance name + global domain" convention ──
-	// Requires a global zone + token. Without them only the explicit
-	// bindings (Phase 1) are reconciled — a skip here, never an early
-	// return, otherwise bindings would never be created when the global
-	// zone is left unset.
-	if zoneID == "" {
-		log.Println("[dns-auto-sync] zone_id not configured; explicit bindings synced, implicit sync skipped")
-	} else {
+	var results []map[string]interface{}
+	func() {
+		s.dnsOpMu.Lock()
+		defer s.dnsOpMu.Unlock()
+
+		instances = s.applyRecentIPOverridesLocked(allInstances, resolved, cycleStartedAt)
+
+		// ── Phase 1: explicit per-instance bindings ───────────────────
+		// Each binding carries its own CF config + zone, so reconciling it must
+		// not depend on the global dns_auto_sync_zone_id — otherwise bindings
+		// are silently never created when that global zone is left unset.
+		results = append(results, s.reconcileExplicitBindings(instances)...)
+
+		// ── Phase 2: implicit "instance name + global domain" convention ──
+		// Requires a global zone + token. Without them only the explicit
+		// bindings (Phase 1) are reconciled — a skip here, never an early
+		// return, otherwise bindings would never be created when the global
+		// zone is left unset.
+		if zoneID == "" {
+			log.Println("[dns-auto-sync] zone_id not configured; explicit bindings synced, implicit sync skipped")
+			return
+		}
 		token := ""
 		if autoCfg != nil {
 			token = autoCfg.Token
@@ -948,10 +1175,10 @@ func (s *Server) runDNSAutoSync() {
 		}
 		if token == "" {
 			log.Println("[dns-auto-sync] no Cloudflare token configured; implicit sync skipped")
-		} else {
-			results = append(results, s.syncImplicitDNS(instances, zoneID, domain, token)...)
+			return
 		}
-	}
+		results = append(results, s.syncImplicitDNS(instances, zoneID, domain, token)...)
+	}()
 
 	// Save last sync time and results summary.
 	s.setConfig("dns_auto_sync_last_time", time.Now().UTC().Format(time.RFC3339))
@@ -1029,6 +1256,11 @@ func (s *Server) resolveLivePublicIPs(ctx context.Context, instances []db.Instan
 		}
 		if live.PublicIP != inst.PublicIP {
 			log.Printf("[dns-auto-sync] %s: stored IP %q is outdated, OCI reports %s", inst.Name, inst.PublicIP, live.PublicIP)
+			if s.store != nil {
+				if err := s.store.UpdateInstancePublicIP(live.ID, live.PublicIP); err != nil {
+					log.Printf("[dns-auto-sync] update public_ip for %s: %v", inst.Name, err)
+				}
+			}
 		}
 		out = append(out, live)
 	}
@@ -1050,11 +1282,240 @@ func applyLivePublicIP(inst db.Instance, vnics []core.Vnic, err error) (db.Insta
 	return inst, true
 }
 
+type aRecordDesired struct {
+	FQDN    string
+	IP      string
+	Proxied *bool
+	TTL     int
+	Comment string
+	Retries int
+}
+
+type reconcileResult struct {
+	Action  string
+	Deleted int
+	Created *cloudflare.DNSRecord
+	Updated *cloudflare.DNSRecord
+	Records []cloudflare.DNSRecord
+}
+
+func effectiveARecordTTL(proxied *bool, requestedTTL int, existingProxied *bool) int {
+	ttl := requestedTTL
+	if ttl == 0 {
+		ttl = 120
+	}
+	if proxied != nil {
+		if *proxied {
+			return 1
+		}
+		return ttl
+	}
+	if existingProxied != nil && *existingProxied {
+		return 1
+	}
+	return ttl
+}
+
+// reconcileARecord ensures zoneID has a single A record for want.FQDN pointing
+// at want.IP without disturbing coexisting non-CNAME records (AAAA/TXT/MX/...).
+// Pre-existing duplicate A records are cleaned up only after a keeper record
+// carries want.IP; when one of the duplicates already carries want.IP, it is
+// kept as-is to avoid Cloudflare error 81058 ("identical record already exists").
+func reconcileARecord(cf *cloudflare.Client, zoneID string, records []cloudflare.DNSRecord, want aRecordDesired) (reconcileResult, error) {
+	aRecords, conflict := findARecordTargets(records, want.FQDN)
+	if conflict != "" {
+		return reconcileResult{Action: "error", Records: records}, fmt.Errorf("conflicting %s record already exists for %s", conflict, want.FQDN)
+	}
+	maxAttempts := want.Retries
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	if len(aRecords) == 0 {
+		desired := cloudflare.DNSRecord{
+			Type:    "A",
+			Name:    want.FQDN,
+			Content: want.IP,
+			Proxied: want.Proxied,
+			TTL:     effectiveARecordTTL(want.Proxied, want.TTL, nil),
+			Comment: want.Comment,
+		}
+		var created *cloudflare.DNSRecord
+		var err error
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			created, err = cf.CreateDNSRecord(zoneID, desired)
+			if err == nil {
+				break
+			}
+			if attempt < maxAttempts {
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		out := make([]cloudflare.DNSRecord, len(records), len(records)+1)
+		copy(out, records)
+		if err == nil {
+			if created != nil {
+				rec := *created
+				if rec.Name == "" {
+					rec.Name = want.FQDN
+				}
+				if rec.Type == "" {
+					rec.Type = "A"
+				}
+				out = append(out, rec)
+			} else {
+				out = append(out, desired)
+			}
+		}
+		return reconcileResult{Action: "create", Created: created, Records: out}, err
+	}
+
+	keeperIdx := -1
+	for i, r := range aRecords {
+		if r.Content == want.IP {
+			keeperIdx = i
+			break
+		}
+	}
+
+	var updated *cloudflare.DNSRecord
+	var keeper cloudflare.DNSRecord
+	patched := false
+
+	if keeperIdx >= 0 {
+		keeper = aRecords[keeperIdx]
+		needsMetaUpdate := want.Proxied != nil && (keeper.Proxied != nil && *keeper.Proxied) != *want.Proxied
+		if !needsMetaUpdate && len(aRecords) == 1 {
+			return reconcileResult{Action: "skip", Records: records}, nil
+		}
+		if needsMetaUpdate {
+			comment := want.Comment
+			if comment == "" {
+				comment = keeper.Comment
+			}
+			patch := cloudflare.DNSRecord{
+				Type:    "A",
+				Name:    want.FQDN,
+				Content: want.IP,
+				Proxied: want.Proxied,
+				TTL:     effectiveARecordTTL(want.Proxied, want.TTL, keeper.Proxied),
+				Comment: comment,
+			}
+			var err error
+			for attempt := 1; attempt <= maxAttempts; attempt++ {
+				updated, err = cf.UpdateDNSRecord(zoneID, keeper.ID, patch)
+				if err == nil {
+					break
+				}
+				if attempt < maxAttempts {
+					time.Sleep(300 * time.Millisecond)
+				}
+			}
+			if err != nil {
+				return reconcileResult{Action: "update", Records: records}, err
+			}
+			patched = true
+			if updated != nil {
+				keeper = *updated
+				if keeper.Name == "" {
+					keeper.Name = want.FQDN
+				}
+				if keeper.Type == "" {
+					keeper.Type = "A"
+				}
+			} else {
+				patch.ID = keeper.ID
+				keeper = patch
+			}
+		}
+	} else {
+		keeperIdx = 0
+		keeper = aRecords[0]
+		proxied := want.Proxied
+		if proxied == nil {
+			proxied = keeper.Proxied
+		}
+		comment := want.Comment
+		if comment == "" {
+			comment = keeper.Comment
+		}
+		patch := cloudflare.DNSRecord{
+			Type:    "A",
+			Name:    want.FQDN,
+			Content: want.IP,
+			Proxied: proxied,
+			TTL:     effectiveARecordTTL(proxied, want.TTL, keeper.Proxied),
+			Comment: comment,
+		}
+		var err error
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			updated, err = cf.UpdateDNSRecord(zoneID, keeper.ID, patch)
+			if err == nil {
+				break
+			}
+			if attempt < maxAttempts {
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		if err != nil {
+			return reconcileResult{Action: "update", Records: records}, err
+		}
+		patched = true
+		if updated != nil {
+			keeper = *updated
+			if keeper.Name == "" {
+				keeper.Name = want.FQDN
+			}
+			if keeper.Type == "" {
+				keeper.Type = "A"
+			}
+		} else {
+			patch.ID = keeper.ID
+			keeper = patch
+		}
+	}
+
+	deletedIDs := make(map[string]bool)
+	deleted := 0
+	var delErr error
+	for i, r := range aRecords {
+		if i == keeperIdx {
+			continue
+		}
+		if err := cf.DeleteDNSRecord(zoneID, r.ID); err != nil {
+			if delErr == nil {
+				delErr = err
+			}
+			continue
+		}
+		deletedIDs[r.ID] = true
+		deleted++
+	}
+
+	out := make([]cloudflare.DNSRecord, 0, len(records)-deleted)
+	for _, r := range records {
+		if deletedIDs[r.ID] {
+			continue
+		}
+		if patched && r.ID == keeper.ID {
+			out = append(out, keeper)
+			continue
+		}
+		out = append(out, r)
+	}
+	return reconcileResult{
+		Action:  "update",
+		Deleted: deleted,
+		Updated: updated,
+		Records: out,
+	}, delErr
+}
+
 // syncImplicitDNS reconciles instances without explicit bindings against the
 // global zone using the legacy "instance name [+ domain]" convention. Returns
 // per-instance result entries (update/create/error).
 func (s *Server) syncImplicitDNS(instances []db.Instance, zoneID, domain, token string) []map[string]interface{} {
-	cf := cloudflare.New(token)
+	cf := s.newCloudflareClient(token)
 	existingRecords, err := cf.ListDNSRecords(zoneID)
 	if err != nil {
 		log.Printf("[dns-auto-sync] list dns records: %v", err)
@@ -1062,9 +1523,7 @@ func (s *Server) syncImplicitDNS(instances []db.Instance, zoneID, domain, token 
 	}
 
 	var results []map[string]interface{}
-	normalize := func(s string) string {
-		return strings.ToLower(strings.TrimRight(s, "."))
-	}
+	claimed := make(map[string]string)
 
 	for _, inst := range instances {
 		if inst.PublicIP == "" {
@@ -1075,82 +1534,94 @@ func (s *Server) syncImplicitDNS(instances []db.Instance, zoneID, domain, token 
 		if bErr == nil && len(bindings) > 0 {
 			continue
 		}
-		// Nothing changed since the last sync.
-		if inst.DNSLastIP == inst.PublicIP {
+
+		// Build DNS name: instance name + optional domain suffix, then resolve
+		// against the zone so relative names match Cloudflare's FQDN records.
+		rawName := buildImplicitDNSName(inst.Name, domain)
+		fqdn, zErr := s.resolveCanonicalDNSName(cf, zoneID, rawName)
+		if zErr != nil {
+			log.Printf("[dns-auto-sync] resolve %s: %v", rawName, zErr)
+			results = append(results, map[string]interface{}{
+				"instance": inst.Name,
+				"dns":      rawName,
+				"ip":       inst.PublicIP,
+				"action":   "error",
+				"error":    zErr.Error(),
+			})
+			continue
+		}
+		if owner, dup := claimed[fqdn]; dup {
+			log.Printf("[dns-auto-sync] skipping %s: %s already claimed by %s", inst.Name, fqdn, owner)
+			results = append(results, map[string]interface{}{
+				"instance": inst.Name,
+				"dns":      fqdn,
+				"ip":       inst.PublicIP,
+				"action":   "error",
+				"error":    fmt.Sprintf("duplicate dns name %s already claimed by instance %s", fqdn, owner),
+			})
+			continue
+		}
+		claimed[fqdn] = inst.Name
+
+		lastIP := inst.DNSLastIP
+		res, err := reconcileARecord(cf, zoneID, existingRecords, aRecordDesired{
+			FQDN:    fqdn,
+			IP:      inst.PublicIP,
+			TTL:     120,
+			Retries: 1,
+		})
+		existingRecords = res.Records
+
+		if err != nil {
+			log.Printf("[dns-auto-sync] %s %s: %v", res.Action, inst.Name, err)
+			entry := map[string]interface{}{
+				"instance": inst.Name,
+				"dns":      fqdn,
+				"ip":       inst.PublicIP,
+				"action":   res.Action,
+				"error":    err.Error(),
+			}
+			if res.Deleted > 0 {
+				entry["deleted_duplicates"] = res.Deleted
+			}
+			results = append(results, entry)
 			continue
 		}
 
-		// Build DNS name: instance name + optional domain suffix.
-		dnsName := inst.Name
-		if domain != "" {
-			dnsName = inst.Name + "." + domain
-		}
-		lastIP := inst.DNSLastIP
-		target := normalize(dnsName)
-
-		// Check if a DNS record already exists for this instance.
-		var existingRecord *cloudflare.DNSRecord
-		for _, rec := range existingRecords {
-			if normalize(rec.Name) == target {
-				recCopy := rec
-				existingRecord = &recCopy
-				break
+		if res.Action == "skip" {
+			if inst.DNSLastIP != inst.PublicIP {
+				if err := s.store.UpdateInstanceDNSIP(inst.ID, inst.PublicIP); err != nil {
+					log.Printf("[dns-auto-sync] save last IP for %s: %v", inst.Name, err)
+				}
 			}
+			continue
 		}
 
-		if existingRecord != nil {
-			// Update existing record.
-			_, err := cf.UpdateDNSRecord(zoneID, existingRecord.ID, cloudflare.DNSRecord{
-				Type:    "A",
-				Name:    dnsName,
-				Content: inst.PublicIP,
-				TTL:     120,
-			})
-			if err != nil {
-				log.Printf("[dns-auto-sync] update %s: %v", inst.Name, err)
-				results = append(results, map[string]interface{}{
-					"instance": inst.Name,
-					"dns":      dnsName,
-					"ip":       inst.PublicIP,
-					"action":   "update",
-					"error":    err.Error(),
-				})
-				continue
-			}
-			log.Printf("[dns-auto-sync] %s: %s -> %s (updated)", inst.Name, lastIP, inst.PublicIP)
-			results = append(results, map[string]interface{}{
-				"instance": inst.Name,
-				"dns":      dnsName,
-				"ip":       inst.PublicIP,
-				"action":   "update",
-				"old_ip":   lastIP,
-			})
-		} else {
-			// Create new record.
-			_, err := cf.CreateDNSRecord(zoneID, cloudflare.DNSRecord{
-				Type:    "A",
-				Name:    dnsName,
-				Content: inst.PublicIP,
-				TTL:     120,
-			})
-			if err != nil {
-				log.Printf("[dns-auto-sync] create %s: %v", inst.Name, err)
-				results = append(results, map[string]interface{}{
-					"instance": inst.Name,
-					"dns":      dnsName,
-					"ip":       inst.PublicIP,
-					"action":   "create",
-					"error":    err.Error(),
-				})
-				continue
-			}
+		if res.Action == "create" {
 			log.Printf("[dns-auto-sync] %s: (new) %s (created)", inst.Name, inst.PublicIP)
 			results = append(results, map[string]interface{}{
 				"instance": inst.Name,
-				"dns":      dnsName,
+				"dns":      fqdn,
 				"ip":       inst.PublicIP,
 				"action":   "create",
 			})
+		} else {
+			if res.Deleted > 0 {
+				log.Printf("[dns-auto-sync] %s: %s -> %s (updated, deleted %d duplicate(s))", inst.Name, lastIP, inst.PublicIP, res.Deleted)
+			} else {
+				log.Printf("[dns-auto-sync] %s: %s -> %s (updated)", inst.Name, lastIP, inst.PublicIP)
+			}
+			entry := map[string]interface{}{
+				"instance": inst.Name,
+				"dns":      fqdn,
+				"ip":       inst.PublicIP,
+				"action":   "update",
+				"old_ip":   lastIP,
+			}
+			if res.Deleted > 0 {
+				entry["deleted_duplicates"] = res.Deleted
+			}
+			results = append(results, entry)
 		}
 
 		// Persist last known IP.
@@ -1175,16 +1646,20 @@ func (s *Server) reconcileExplicitBindings(instances []db.Instance) []map[string
 		if bErr != nil || len(bindings) == 0 {
 			continue
 		}
+		allOK := true
 		for _, b := range bindings {
 			entry := s.syncBindingToDNS(inst, b)
 			results = append(results, entry)
 			if entry["error"] != nil {
+				allOK = false
 				log.Printf("[dns-auto-sync] binding %s -> %s: %v", inst.Name, b.Name, entry["error"])
 			}
 		}
-		// Bindings share the instance's dns_last_ip.
-		if err := s.store.UpdateInstanceDNSIP(inst.ID, inst.PublicIP); err != nil {
-			log.Printf("[dns-auto-sync] save last IP for %s: %v", inst.Name, err)
+		// Bindings share the instance's dns_last_ip; advance only when all succeeded.
+		if allOK {
+			if err := s.store.UpdateInstanceDNSIP(inst.ID, inst.PublicIP); err != nil {
+				log.Printf("[dns-auto-sync] save last IP for %s: %v", inst.Name, err)
+			}
 		}
 	}
 	return results
@@ -1210,60 +1685,34 @@ func (s *Server) syncBindingToDNS(inst db.Instance, b db.InstanceDNSBinding) map
 		zoneID = b.ZoneID
 	}
 
-	// Find an existing record with the same name in this zone.
+	fqdn, err := s.resolveCanonicalDNSName(cf, zoneID, b.Name)
+	if err != nil {
+		entry["action"] = "error"
+		entry["error"] = err.Error()
+		return entry
+	}
+	entry["dns"] = fqdn
+
+	// Find existing A records (and CNAME conflicts) with the same FQDN in this zone.
 	records, err := cf.ListDNSRecords(zoneID)
 	if err != nil {
 		entry["action"] = "error"
 		entry["error"] = "list records: " + err.Error()
 		return entry
 	}
-	ttl := b.TTL
-	if ttl == 0 {
-		ttl = 120
-	}
-	// Cloudflare requires TTL=1 (auto) when a record is proxied.
-	if b.Proxied {
-		ttl = 1
-	}
-	existing, conflict := findBindingTarget(records, b.Name)
-	if conflict != "" {
-		entry["action"] = "error"
-		entry["error"] = fmt.Sprintf("conflicting %s record already exists for %s", conflict, b.Name)
-		return entry
-	}
-
-	if existing != nil && existing.Content == inst.PublicIP {
-		entry["action"] = "skip"
-		entry["reason"] = "ip unchanged"
-		return entry
-	}
-
-	record := cloudflare.DNSRecord{
-		Type:    "A",
-		Name:    b.Name,
-		Content: inst.PublicIP,
+	res, err := reconcileARecord(cf, zoneID, records, aRecordDesired{
+		FQDN:    fqdn,
+		IP:      inst.PublicIP,
 		Proxied: &b.Proxied,
-		TTL:     ttl,
+		TTL:     b.TTL,
+		Retries: 2,
+	})
+	entry["action"] = res.Action
+	if res.Action == "skip" {
+		entry["reason"] = "ip unchanged"
 	}
-	// Transient failures (network blips, Cloudflare 5xx/rate limits) are
-	// retried once with a short pause before giving up.
-	for attempt := 1; attempt <= 2; attempt++ {
-		if existing != nil {
-			_, err = cf.UpdateDNSRecord(zoneID, existing.ID, record)
-		} else {
-			_, err = cf.CreateDNSRecord(zoneID, record)
-		}
-		if err == nil {
-			break
-		}
-		if attempt == 1 {
-			time.Sleep(300 * time.Millisecond)
-		}
-	}
-	if existing != nil {
-		entry["action"] = "update"
-	} else {
-		entry["action"] = "create"
+	if res.Deleted > 0 {
+		entry["deleted_duplicates"] = res.Deleted
 	}
 	if err != nil {
 		entry["error"] = err.Error()
@@ -1271,38 +1720,23 @@ func (s *Server) syncBindingToDNS(inst db.Instance, b db.InstanceDNSBinding) map
 	return entry
 }
 
-// findBindingTarget scans a zone's records for the A record that a binding
-// should manage. Non-A records with the same name (CNAME/AAAA/MX/TXT/...) are
-// never matched — they must not be overwritten or deleted by the A-record
-// sync. If such a record exists and no A record does, the type is returned as
-// a conflict so the caller can surface a clear error instead of silently
-// creating a second, conflicting record.
-func findBindingTarget(records []cloudflare.DNSRecord, name string) (existing *cloudflare.DNSRecord, conflict string) {
-	normalize := func(s string) string { return strings.ToLower(strings.TrimRight(s, ".")) }
-	target := normalize(name)
-	var conflicting string
-	for i := range records {
-		if normalize(records[i].Name) != target {
+// findARecordTargets scans a zone's records for all A records matching fqdn.
+// Coexisting non-CNAME records (AAAA/MX/TXT/...) are ignored. A CNAME record
+// sharing fqdn is returned as a conflict because CNAME and A cannot coexist.
+func findARecordTargets(records []cloudflare.DNSRecord, fqdn string) (aRecords []cloudflare.DNSRecord, conflict string) {
+	target := normalizeDNSName(fqdn)
+	for _, rec := range records {
+		if normalizeDNSName(rec.Name) != target {
 			continue
 		}
-		if records[i].Type != "A" {
-			if conflicting == "" {
-				conflicting = records[i].Type
-			}
-			continue
+		if strings.EqualFold(rec.Type, "CNAME") {
+			return nil, "CNAME"
 		}
-		if existing == nil {
-			existing = &records[i]
+		if strings.EqualFold(rec.Type, "A") {
+			aRecords = append(aRecords, rec)
 		}
 	}
-	if existing == nil {
-		return nil, conflicting
-	}
-	if conflicting != "" {
-		// A record and a conflicting record share the name — refuse to guess.
-		return nil, conflicting
-	}
-	return existing, ""
+	return aRecords, ""
 }
 
 // ── DNS Auto-Sync API Handlers ──────────────────────────────────────────
@@ -1349,11 +1783,6 @@ func (s *Server) handleCloudflareAutoSyncTrigger(w http.ResponseWriter, r *http.
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	// Non-blocking send to trigger channel; if the monitor is busy, it will
-	// pick up the next tick anyway.
-	select {
-	case s.dnsAutoSyncTrigger <- struct{}{}:
-	default:
-	}
+	s.triggerDNSAutoSync()
 	jsonOK(w, map[string]string{"status": "triggered"})
 }

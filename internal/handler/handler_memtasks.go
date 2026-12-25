@@ -250,16 +250,20 @@ func (s *Server) runChangeIPAttempt(task *memTask) bool {
 	if err != nil {
 		return false
 	}
-	log.Printf("[mem-task] change-ip done: %s -> %s", task.InstanceID, newIP)
-	if task.ChangeCfDNS {
-		if err := s.updateCfDNSAfterChangeIP(task.TenantID, task.SelectedDomainCfgID, task.InstanceID, task.DomainPrefix, task.Domain, newIP, task.EnableProxy, task.TTL, task.Remark); err != nil {
-			log.Printf("[mem-task] change-ip dns: %v", err)
-		}
-	}
-	if err := s.store.UpdateInstancePublicIP(task.InstanceID, newIP); err != nil {
+	compID := compositeInstanceID(task.TenantID, task.InstanceID)
+	log.Printf("[mem-task] change-ip done: %s -> %s", compID, newIP)
+	if err := s.store.UpdateInstancePublicIP(compID, newIP); err != nil {
 		log.Printf("[mem-task] change-ip update public_ip: %v", err)
 	}
-	s.notify(task.TenantID, fmt.Sprintf("【更换公共IP】实例 %s 新公网IP: %s", task.InstanceID, newIP))
+	s.recordChangedIP(compID, newIP)
+	if task.ChangeCfDNS {
+		if err := s.updateCfDNSAfterChangeIP(task.TenantID, task.SelectedDomainCfgID, compID, task.DomainPrefix, task.Domain, newIP, task.EnableProxy, task.TTL, task.Remark); err != nil {
+			log.Printf("[mem-task] change-ip dns: %v", err)
+		}
+	} else {
+		s.triggerDNSAutoSync()
+	}
+	s.notify(task.TenantID, fmt.Sprintf("【更换公共IP】实例 %s 新公网IP: %s", compID, newIP))
 	memTasksMu.Lock()
 	delete(memTasks, task.ID)
 	memTasksMu.Unlock()

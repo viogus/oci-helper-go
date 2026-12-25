@@ -66,6 +66,14 @@ type Server struct {
 	// DNS auto-sync
 	dnsAutoSyncTrigger chan struct{}
 	dnsSyncState       dnsAutoSyncState
+	// dnsOpMu serializes Cloudflare DNS write/reconcile phases across
+	// runDNSAutoSync, updateCfDNSAfterChangeIP, and handleCloudflareOCISync.
+	// Never acquire dnsSyncState.mu while holding dnsOpMu.
+	dnsOpMu        sync.Mutex
+	dnsIPOverrides map[string]dnsIPOverride // guarded by dnsOpMu
+	cfBaseURL      string                   // optional override for tests
+	cfZoneNamesMu  sync.RWMutex
+	cfZoneNames    map[string]string
 
 	conversationCache   map[string]conversationEntry
 	conversationCacheMu sync.Mutex
@@ -199,6 +207,8 @@ func New(cfg *config.Config, store *db.Store) *Server {
 		stopping:            make(chan struct{}),
 		dnsAutoSyncTrigger:  make(chan struct{}, 1),
 		dnsSyncState:        dnsAutoSyncState{},
+		dnsIPOverrides:      make(map[string]dnsIPOverride),
+		cfZoneNames:         make(map[string]string),
 		conversationCache:   make(map[string]conversationEntry),
 		conversationCacheMu: sync.Mutex{},
 		geoLimiter:          newWindowLimiter(40, time.Minute),

@@ -13,11 +13,12 @@ import (
 	"time"
 )
 
-const baseURL = "https://api.cloudflare.com/client/v4"
+const defaultBaseURL = "https://api.cloudflare.com/client/v4"
 
 type Client struct {
-	token  string
-	client *http.Client
+	token   string
+	baseURL string
+	client  *http.Client
 }
 
 type Zone struct {
@@ -43,10 +44,46 @@ type apiResponse[T any] struct {
 }
 
 func New(token string) *Client {
-	return &Client{
-		token:  token,
-		client: &http.Client{Timeout: 30 * time.Second},
+	return NewWithBaseURL(token, defaultBaseURL)
+}
+
+func NewWithBaseURL(token, baseURL string) *Client {
+	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if b == "" {
+		b = defaultBaseURL
 	}
+	return &Client{
+		token:   token,
+		baseURL: b,
+		client:  &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (c *Client) GetZone(zoneID string) (*Zone, error) {
+	var resp apiResponse[Zone]
+	if err := c.do("GET", "/zones/"+url.PathEscape(zoneID), nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp.Result, nil
+}
+
+// CanonicalDNSName normalizes a DNS record name against its zone name so
+// relative names ("vps1"), multi-label relative names ("vps1.sub"), and the
+// apex marker ("@") all expand to the lowercase FQDN form returned by
+// Cloudflare's ListDNSRecords API.
+func CanonicalDNSName(name, zoneName string) string {
+	n := strings.ToLower(strings.TrimRight(strings.TrimSpace(name), "."))
+	z := strings.ToLower(strings.TrimRight(strings.TrimSpace(zoneName), "."))
+	if n == "" || n == "@" {
+		if z != "" {
+			return z
+		}
+		return n
+	}
+	if z == "" || n == z || strings.HasSuffix(n, "."+z) {
+		return n
+	}
+	return n + "." + z
 }
 
 func (c *Client) ListZones() ([]Zone, error) {
@@ -107,24 +144,84 @@ func (c *Client) DeleteDNSRecord(zoneID, recordID string) error {
 }
 
 func (c *Client) UpdateDNSRecordIP(zoneID, name, newIP string) error {
+	trimmed := strings.ToLower(strings.TrimRight(strings.TrimSpace(name), "."))
+	if trimmed == "" {
+		return fmt.Errorf("dns record name required")
+	}
+	zoneName := ""
+	if z, err := c.GetZone(zoneID); err != nil {
+		if trimmed == "@" || !strings.Contains(trimmed, ".") {
+			return fmt.Errorf("get zone %s: %w", zoneID, err)
+		}
+	} else if z != nil {
+		zoneName = z.Name
+	}
+	target := CanonicalDNSName(trimmed, zoneName)
+
 	records, err := c.ListDNSRecords(zoneID)
 	if err != nil {
 		return err
 	}
-	// Normalize name for comparison: strip trailing dot, lowercase.
-	normalize := func(s string) string {
-		s = strings.TrimRight(s, ".")
-		return strings.ToLower(s)
-	}
-	target := normalize(name)
+	var aRecords []DNSRecord
 	for _, r := range records {
-		if normalize(r.Name) == target {
-			r.Content = newIP
-			_, err := c.UpdateDNSRecord(zoneID, r.ID, r)
-			return err
+		rn := strings.ToLower(strings.TrimRight(strings.TrimSpace(r.Name), "."))
+		if rn != target {
+			continue
+		}
+		if strings.EqualFold(r.Type, "CNAME") {
+			return fmt.Errorf("conflicting CNAME record already exists for %s", target)
+		}
+		if strings.EqualFold(r.Type, "A") {
+			aRecords = append(aRecords, r)
 		}
 	}
-	return fmt.Errorf("dns record %s not found in zone %s", name, zoneID)
+	if len(aRecords) == 0 {
+		return fmt.Errorf("dns record %s not found in zone %s", target, zoneID)
+	}
+
+	// Prefer keeping a record that already carries newIP so we never PATCH
+	// another record to the same IP before deleting the duplicate (which
+	// Cloudflare rejects with error 81058).
+	keeperIdx := -1
+	for i, r := range aRecords {
+		if r.Content == newIP {
+			keeperIdx = i
+			break
+		}
+	}
+	if keeperIdx < 0 {
+		keeper := aRecords[0]
+		ttl := keeper.TTL
+		if ttl == 0 {
+			ttl = 120
+		}
+		if keeper.Proxied != nil && *keeper.Proxied {
+			ttl = 1
+		}
+		_, err := c.UpdateDNSRecord(zoneID, keeper.ID, DNSRecord{
+			Type:    "A",
+			Name:    target,
+			Content: newIP,
+			Proxied: keeper.Proxied,
+			TTL:     ttl,
+			Comment: keeper.Comment,
+		})
+		if err != nil {
+			return err
+		}
+		keeperIdx = 0
+	}
+
+	var delErr error
+	for i, r := range aRecords {
+		if i == keeperIdx {
+			continue
+		}
+		if err := c.DeleteDNSRecord(zoneID, r.ID); err != nil && delErr == nil {
+			delErr = err
+		}
+	}
+	return delErr
 }
 
 func (c *Client) do(method, path string, body interface{}, result interface{}) error {
@@ -137,7 +234,11 @@ func (c *Client) do(method, path string, body interface{}, result interface{}) e
 		}
 	}
 
-	req, err := http.NewRequest(method, baseURL+path, bytes.NewReader(bodyBytes))
+	base := c.baseURL
+	if base == "" {
+		base = defaultBaseURL
+	}
+	req, err := http.NewRequest(method, base+path, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return fmt.Errorf("request: %w", err)
 	}

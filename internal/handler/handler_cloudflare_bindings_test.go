@@ -316,42 +316,61 @@ func TestValidDNSName(t *testing.T) {
 	}
 }
 
-// TestFindBindingTarget covers A-record matching and conflict reporting.
-func TestFindBindingTarget(t *testing.T) {
+// TestFindARecordTargets covers A-record matching, duplicate collection,
+// coexistence with AAAA/TXT/MX, and CNAME conflict reporting.
+func TestFindARecordTargets(t *testing.T) {
 	records := []cloudflare.DNSRecord{
 		{ID: "1", Type: "A", Name: "z.example.com", Content: "1.1.1.1"},
 		{ID: "2", Type: "CNAME", Name: "b.example.com", Content: "target"},
 		{ID: "3", Type: "MX", Name: "example.com", Content: "10 mx"},
 		{ID: "4", Type: "A", Name: "A.EXAMPLE.COM.", Content: "2.2.2.2"},
+		{ID: "5", Type: "AAAA", Name: "a.example.com", Content: "2001:db8::1"},
+		{ID: "6", Type: "TXT", Name: "a.example.com", Content: "v=spf1 -all"},
+		{ID: "7", Type: "A", Name: "dup.example.com", Content: "3.3.3.3"},
+		{ID: "8", Type: "A", Name: "DUP.example.com.", Content: "4.4.4.4"},
 	}
 
-	// Matches the A record (case/trailing-dot insensitive).
-	got, conflict := findBindingTarget(records, "a.example.com")
+	// Matches the A record (case/trailing-dot insensitive) and ignores AAAA/TXT.
+	got, conflict := findARecordTargets(records, "a.example.com")
 	if conflict != "" {
 		t.Fatalf("unexpected conflict %q", conflict)
 	}
-	if got == nil || got.ID != "4" {
-		t.Fatalf("expected A record id 4, got %+v", got)
+	if len(got) != 1 || got[0].ID != "4" {
+		t.Fatalf("expected single A record id 4, got %+v", got)
 	}
 
 	// No record at all.
-	got, conflict = findBindingTarget(records, "nope.example.com")
-	if got != nil || conflict != "" {
+	got, conflict = findARecordTargets(records, "nope.example.com")
+	if len(got) != 0 || conflict != "" {
 		t.Fatalf("expected no match, got %+v conflict %q", got, conflict)
 	}
 
 	// CNAME with the same name -> conflict.
-	got, conflict = findBindingTarget(records, "b.example.com")
-	if got != nil || conflict != "CNAME" {
+	got, conflict = findARecordTargets(records, "b.example.com")
+	if len(got) != 0 || conflict != "CNAME" {
 		t.Fatalf("expected CNAME conflict, got %+v conflict %q", got, conflict)
 	}
 
-	// A + AAAA for the same name -> refuse to guess.
+	// CNAME + A with the same name -> conflict.
 	both := append(append([]cloudflare.DNSRecord{}, records...),
-		cloudflare.DNSRecord{ID: "5", Type: "A", Name: "c.example.com", Content: "3.3.3.3"},
-		cloudflare.DNSRecord{ID: "6", Type: "AAAA", Name: "c.example.com", Content: "::1"})
-	got, conflict = findBindingTarget(both, "c.example.com")
-	if got != nil || conflict == "" {
-		t.Fatalf("expected conflict for mixed A/AAAA, got %+v conflict %q", got, conflict)
+		cloudflare.DNSRecord{ID: "9", Type: "A", Name: "b.example.com", Content: "5.5.5.5"})
+	got, conflict = findARecordTargets(both, "b.example.com")
+	if len(got) != 0 || conflict != "CNAME" {
+		t.Fatalf("expected CNAME conflict for mixed A/CNAME, got %+v conflict %q", got, conflict)
+	}
+
+	// Multiple A records are all returned so callers can deduplicate.
+	got, conflict = findARecordTargets(records, "dup.example.com")
+	if conflict != "" {
+		t.Fatalf("unexpected conflict %q", conflict)
+	}
+	if len(got) != 2 || got[0].ID != "7" || got[1].ID != "8" {
+		t.Fatalf("expected A records [7, 8], got %+v", got)
+	}
+
+	// MX-only name returns no A records and no conflict.
+	got, conflict = findARecordTargets(records, "example.com")
+	if conflict != "" || len(got) != 0 {
+		t.Fatalf("expected no match and no conflict for MX-only apex, got %+v conflict %q", got, conflict)
 	}
 }

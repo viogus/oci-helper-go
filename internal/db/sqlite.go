@@ -47,6 +47,20 @@ func (s *Store) qctx() context.Context {
 	return context.Background()
 }
 
+// CloneWithSecretKey returns a shallow copy of the store carrying an isolated
+// secretState initialized with key (or disabled if len(key) != 32). Used by
+// backup restore so rows encrypted inside a transaction use the target key
+// without mutating the live store before Commit succeeds.
+func (s *Store) CloneWithSecretKey(key []byte) *Store {
+	cp := *s
+	st := &secretState{}
+	if len(key) == 32 {
+		st.key = append([]byte(nil), key...)
+	}
+	cp.secret = st
+	return &cp
+}
+
 func New(path string) (*Store, error) {
 	// Apply pragmas on every pooled connection, not just the one that ran the
 	// migrations. WAL allows concurrent readers while SQLite still serializes

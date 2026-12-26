@@ -26,9 +26,9 @@
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="created_at" :label="$t('common.createdAt')" width="170">
+      <el-table-column prop="createdAt" :label="$t('common.createdAt')" width="170">
         <template #default="{ row }">
-          {{ formatTime(row.created_at) }}
+          {{ formatTime(row.createdAt) }}
         </template>
       </el-table-column>
       <el-table-column :label="$t('users.actions')" width="260" fixed="right">

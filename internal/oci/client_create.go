@@ -245,7 +245,6 @@ func (c *Client) LaunchTaskInstance(ctx context.Context, ad, shape, imageID, sub
 		details.Metadata = map[string]string{
 			"user_data": base64.StdEncoding.EncodeToString([]byte(BuildCloudInit(rootPassword))),
 		}
-		details.FreeformTags = map[string]string{"root-password": rootPassword}
 	}
 	resp, err := c.compute.LaunchInstance(ctx, core.LaunchInstanceRequest{LaunchInstanceDetails: details})
 	if err != nil {

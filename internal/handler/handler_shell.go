@@ -71,8 +71,25 @@ func sshHostKeyID(inst *db.Instance, host string) string {
 	return inst.ID + "|" + host
 }
 
+// normalizeWSHost normalizes a host[:port] string by lowercasing and stripping
+// default ports (80 for http/ws, 443 for https/wss) so reverse-proxy Origin
+// checks match across implicit vs explicit default ports.
+func normalizeWSHost(scheme, host string) string {
+	h, p, err := net.SplitHostPort(host)
+	if err != nil {
+		return strings.ToLower(strings.TrimSpace(host))
+	}
+	h = strings.ToLower(strings.TrimSpace(h))
+	if (p == "80" && (scheme == "http" || scheme == "ws")) ||
+		(p == "443" && (scheme == "https" || scheme == "wss")) {
+		return h
+	}
+	return net.JoinHostPort(h, p)
+}
+
 // sameOriginWS requires browser WebSocket upgrades to match the request host
-// (including port). Non-browser clients omitting Origin remain allowed.
+// (normalizing default ports and honoring X-Forwarded-Host from trusted proxies).
+// Non-browser clients omitting Origin remain allowed.
 func sameOriginWS(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -82,7 +99,29 @@ func sameOriginWS(r *http.Request) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	reqHost := r.Host
+	reqScheme := "http"
+	hasExplicitScheme := r.TLS != nil
+	if r.TLS != nil {
+		reqScheme = "https"
+	}
+	if isTrustedProxy(r.RemoteAddr) {
+		if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); xfh != "" {
+			reqHost = xfh
+		}
+		if xfp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); xfp == "http" || xfp == "https" {
+			reqScheme = xfp
+			hasExplicitScheme = true
+		}
+	}
+	if hasExplicitScheme && scheme != reqScheme {
+		return false
+	}
+	return normalizeWSHost(scheme, u.Host) == normalizeWSHost(reqScheme, reqHost)
 }
 
 var shellUpgrader = websocket.Upgrader{
@@ -112,6 +151,14 @@ func userCandidates(loginUser string) []string {
 // An optional ssh_user param pins the SSH login user (e.g. "debian"); when
 // omitted, conventional users (opc/root/ubuntu/debian/admin) are tried.
 func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		http.Error(w, "Upgrade Required", http.StatusUpgradeRequired)
+		return
+	}
+	if !sameOriginWS(r) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 	// ── Parse params ──────────────────────────────────────────────────
 	tenantID, _ := strconv.ParseInt(r.URL.Query().Get("tenant_id"), 10, 64)
 	instanceID := r.URL.Query().Get("instance_id")
@@ -138,17 +185,26 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// ── Look up instance in local DB for IPs ──────────────────────────
-	inst, err := s.store.GetInstanceByID(instanceID)
+	// ── Look up instance in local DB for IPs and verify tenant ownership ──
+	compID := compositeInstanceID(tenantID, instanceID)
+	inst, err := s.store.GetInstanceByID(compID)
 	if err != nil || inst == nil {
 		jsonErr(w, "instance not found in local DB — sync first")
 		return
 	}
+	if inst.TenantID != 0 && inst.TenantID != tenantID {
+		jsonErrStatus(w, "instance does not belong to the selected tenant", http.StatusForbidden)
+		return
+	}
 
-	// ── Fetch SSH key with private key ────────────────────────────────
+	// ── Fetch SSH key with private key and verify tenant ownership ────
 	sshKey, err := s.store.GetSSHKeyByID(sshKeyID)
 	if err != nil || sshKey == nil {
 		jsonErr(w, "SSH key not found")
+		return
+	}
+	if sshKey.TenantID != 0 && sshKey.TenantID != tenantID {
+		jsonErrStatus(w, "SSH key does not belong to the selected tenant", http.StatusForbidden)
 		return
 	}
 	if sshKey.PrivateKey == "" {
@@ -254,8 +310,46 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 
 	// ── Bidirectional I/O bridge ──────────────────────────────────────
 	var wg sync.WaitGroup
+	var wsWriteMu sync.Mutex
 	done := make(chan struct{})
 	var closeDone sync.Once
+
+	writeJSON := func(msg wsMessage) error {
+		wsWriteMu.Lock()
+		defer wsWriteMu.Unlock()
+		_ = wsConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return wsConn.WriteJSON(msg)
+	}
+
+	_ = wsConn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	wsConn.SetPongHandler(func(string) error {
+		_ = wsConn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		return nil
+	})
+
+	// Keepalive Ping loop so idle terminal sessions are not dropped.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer recoverBackground("shell-ws-ping")
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				err := wsConn.WriteMessage(websocket.PingMessage, nil)
+				wsWriteMu.Unlock()
+				if err != nil {
+					closeDone.Do(func() { close(done) })
+					return
+				}
+			}
+		}
+	}()
 
 	// stdout + stderr → WebSocket
 	wg.Add(1)
@@ -270,7 +364,7 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 			if n > 0 {
 				encoded := base64.StdEncoding.EncodeToString(buf[:n])
 				msg := wsMessage{Type: "output", Data: encoded}
-				if writeErr := wsConn.WriteJSON(msg); writeErr != nil {
+				if writeErr := writeJSON(msg); writeErr != nil {
 					return
 				}
 			}
@@ -289,6 +383,7 @@ func (s *Server) handleShellWS(w http.ResponseWriter, r *http.Request) {
 		defer closeDone.Do(func() { close(done) })
 		defer recoverBackground("shell-ws-to-stdin")
 		for {
+			_ = wsConn.SetReadDeadline(time.Now().Add(60 * time.Second))
 			_, raw, readErr := wsConn.ReadMessage()
 			if readErr != nil {
 				closeDone.Do(func() { close(done) })
@@ -358,8 +453,10 @@ func (s *Server) connectSSH(ctx context.Context, tenant *db.Tenant, inst *db.Ins
 
 	// ── Strategy 2: Try private IP ────────────────────────────────────
 	if inst.PrivateIP != "" && inst.PrivateIP != inst.PublicIP {
+		privConfig := *config
+		privConfig.HostKeyCallback = tofuHostKeyCallback(sshHostKeyID(inst, inst.PrivateIP))
 		for _, user := range users {
-			cfg := *config
+			cfg := privConfig
 			cfg.User = user
 			client, dialErr := gossh.Dial("tcp", net.JoinHostPort(inst.PrivateIP, "22"), &cfg)
 			if dialErr == nil {
@@ -388,6 +485,9 @@ func (s *Server) connectViaConsoleProxy(ctx context.Context, tenant *db.Tenant, 
 	if err != nil {
 		return nil, nil, fmt.Errorf("oci client: %w", err)
 	}
+	if inst.Region != "" {
+		client.SetRegion(inst.Region)
+	}
 
 	// Extract instance OCID from composite ID
 	instanceOCID := inst.OCID
@@ -412,7 +512,9 @@ func (s *Server) connectViaConsoleProxy(ctx context.Context, tenant *db.Tenant, 
 
 	// Build a cleanup function that accumulates resources as we acquire them.
 	cleanup := func() {
-		if delErr := client.DeleteConsoleConnection(context.Background(), connID); delErr != nil {
+		delCtx, delCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer delCancel()
+		if delErr := client.DeleteConsoleConnection(delCtx, connID); delErr != nil {
 			log.Printf("[shell] cleanup console connection %s: %v", connID, delErr)
 		}
 	}
@@ -468,6 +570,8 @@ func (s *Server) connectViaConsoleProxy(ctx context.Context, tenant *db.Tenant, 
 	// failure consumes the underlying TCP stream, so reusing it for the next
 	// username would always fail.
 	targetAddr := net.JoinHostPort(proxyInfo.TargetHost, strconv.Itoa(proxyInfo.TargetPort))
+	consoleConfig := *config
+	consoleConfig.HostKeyCallback = tofuHostKeyCallback(sshHostKeyID(inst, "target|"+targetAddr))
 	dialTarget := func() (net.Conn, error) {
 		conn, derr := proxyClient.Dial("tcp", targetAddr)
 		if derr == nil {
@@ -491,7 +595,7 @@ func (s *Server) connectViaConsoleProxy(ctx context.Context, tenant *db.Tenant, 
 			lastErr = derr
 			continue
 		}
-		cfg := *config
+		cfg := consoleConfig
 		cfg.User = user
 		sshConn, chans, reqs, sshErr := gossh.NewClientConn(proxyConn, targetAddr, &cfg)
 		if sshErr == nil {

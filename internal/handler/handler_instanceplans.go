@@ -34,6 +34,9 @@ func (s *Server) handleInstancePlans(w http.ResponseWriter, r *http.Request) {
 		jsonOK(w, map[string]interface{}{"data": list, "total": total, "page": page, "size": size})
 
 	case http.MethodPost:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		var req struct {
 			Name               string  `json:"name"`
 			TenantID           int64   `json:"tenant_id"`
@@ -87,6 +90,9 @@ func (s *Server) handleInstancePlanByID(w http.ResponseWriter, r *http.Request) 
 
 	switch r.Method {
 	case http.MethodPut:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		var req struct {
 			Name               string  `json:"name"`
 			Shape              string  `json:"shape"`
@@ -120,6 +126,9 @@ func (s *Server) handleInstancePlanByID(w http.ResponseWriter, r *http.Request) 
 		jsonOK(w, p)
 
 	case http.MethodDelete:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		if err := s.store.DeleteInstancePlan(id); err != nil {
 			s.apiErr(w, r, "delete plan: ", err)
 			return

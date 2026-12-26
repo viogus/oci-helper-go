@@ -123,7 +123,7 @@ func (s *Server) startVersionUpdateNotify() {
 				TagName string `json:"tag_name"`
 				Body    string `json:"body"`
 			}
-			if json.NewDecoder(resp.Body).Decode(&info) != nil || info.TagName == "" {
+			if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info) != nil || info.TagName == "" {
 				resp.Body.Close()
 				continue
 			}
@@ -198,7 +198,7 @@ func archiveThenTruncate(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}

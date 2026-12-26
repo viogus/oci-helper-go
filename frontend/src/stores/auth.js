@@ -10,7 +10,7 @@ export const useAuthStore = defineStore('auth', () => {
   async function checkSession() {
     try {
       const cfg = await authApi.getConfig()
-      user.value = { name: cfg.username || 'admin' }
+      user.value = { name: cfg.username || 'admin', role: cfg.role || 'user' }
       // Fetch CSRF token after session is validated.
       try {
         const csrfResp = await authApi.getCSRFToken()
@@ -36,6 +36,7 @@ export const useAuthStore = defineStore('auth', () => {
   async function doLogout() {
     try { await authApi.logout() } catch {}
     user.value = null
+    clearCSRFToken()
   }
 
   return { user, isAuthenticated, checkSession, doLogin, doLogout }

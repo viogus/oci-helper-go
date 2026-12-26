@@ -166,7 +166,14 @@ const form = reactive({
   cidr: '',
   label: '',
   type: 'pool',
-  enabled: true
+  enabled: true,
+  lat: 0,
+  lng: 0,
+  country: '',
+  area: '',
+  city: '',
+  org: '',
+  asn: ''
 })
 
 function resetForm() {
@@ -174,6 +181,13 @@ function resetForm() {
   form.label = ''
   form.type = 'pool'
   form.enabled = true
+  form.lat = 0
+  form.lng = 0
+  form.country = ''
+  form.area = ''
+  form.city = ''
+  form.org = ''
+  form.asn = ''
 }
 
 onMounted(() => {
@@ -235,6 +249,13 @@ function handleEdit(row) {
   form.label = row.label || ''
   form.type = row.type || 'pool'
   form.enabled = !!row.enabled
+  form.lat = row.lat || 0
+  form.lng = row.lng || 0
+  form.country = row.country || ''
+  form.area = row.area || ''
+  form.city = row.city || ''
+  form.org = row.org || ''
+  form.asn = row.asn || ''
   dialogVisible.value = true
 }
 
@@ -250,7 +271,14 @@ async function handleSave() {
         cidr: form.cidr,
         label: form.label,
         type: form.type,
-        enabled: form.enabled
+        enabled: form.enabled,
+        lat: form.lat,
+        lng: form.lng,
+        country: form.country,
+        area: form.area,
+        city: form.city,
+        org: form.org,
+        asn: form.asn
       })
       ElMessage.success('Updated')
     } else {
@@ -277,7 +305,14 @@ async function handleToggleEnabled(row, val) {
       cidr: row.cidr,
       label: row.label,
       type: row.type,
-      enabled: val
+      enabled: val,
+      lat: row.lat || 0,
+      lng: row.lng || 0,
+      country: row.country || '',
+      area: row.area || '',
+      city: row.city || '',
+      org: row.org || '',
+      asn: row.asn || ''
     })
     row.enabled = val
   } catch (e) {

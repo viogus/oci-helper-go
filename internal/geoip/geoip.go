@@ -4,10 +4,11 @@ package geoip
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -22,15 +23,11 @@ type Info struct {
 	Asn     string  `json:"as"`
 }
 
-// Provider endpoints. Variables so tests can point them at a local server.
+// Provider endpoint. Variable so tests can point it at a local server.
 var (
-	// ipwho.is: free, key-less and served over HTTPS, so it is the primary
-	// source.
+	// ipwho.is: free, key-less and served over HTTPS. The plaintext HTTP
+	// ip-api.com fallback was removed to prevent unencrypted egress / MITM.
 	ipwhoisBase = "https://ipwho.is/"
-	// ip-api.com: the free plan is plain HTTP only — its HTTPS endpoint
-	// answers 403 {"status":"fail"} without a paid key. Kept as a fallback for
-	// networks that cannot reach ipwho.is.
-	ipapiBase = "http://ip-api.com/json/"
 )
 
 // ipwhoisResponse matches the JSON returned by ipwho.is.
@@ -48,21 +45,8 @@ type ipwhoisResponse struct {
 	} `json:"connection"`
 }
 
-// ipAPIResponse matches the JSON returned by ip-api.com.
-type ipAPIResponse struct {
-	Lat        float64 `json:"lat"`
-	Lon        float64 `json:"lon"`
-	Country    string  `json:"country"`
-	RegionName string  `json:"regionName"`
-	City       string  `json:"city"`
-	Org        string  `json:"org"`
-	As         string  `json:"as"`
-	Status     string  `json:"status"`
-	Message    string  `json:"message,omitempty"`
-}
-
-// Lookup resolves the geolocation of a public IP address.
-// Returns nil if the IP is private/loopback or every provider fails.
+// Lookup resolves the geolocation of a public IP address over HTTPS.
+// Returns an error if the IP is private/loopback or the provider fails.
 func Lookup(ip string) (*Info, error) {
 	// Skip private and loopback addresses — no geolocation data.
 	if isPrivate(ip) {
@@ -70,19 +54,15 @@ func Lookup(ip string) (*Info, error) {
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
-	info, errWhois := lookupIPWhois(client, ip)
-	if errWhois == nil {
-		return info, nil
+	info, err := lookupIPWhois(client, ip)
+	if err != nil {
+		return nil, fmt.Errorf("geoip: ipwho.is: %w", err)
 	}
-	info, errAPI := lookupIPApi(client, ip)
-	if errAPI == nil {
-		return info, nil
-	}
-	return nil, fmt.Errorf("geoip: ipwho.is: %v; ip-api.com: %v", errWhois, errAPI)
+	return info, nil
 }
 
 func lookupIPWhois(client *http.Client, ip string) (*Info, error) {
-	resp, err := client.Get(ipwhoisBase + ip)
+	resp, err := client.Get(ipwhoisBase + url.PathEscape(ip))
 	if err != nil {
 		return nil, fmt.Errorf("request: %w", err)
 	}
@@ -92,7 +72,7 @@ func lookupIPWhois(client *http.Client, ip string) (*Info, error) {
 	}
 
 	var raw ipwhoisResponse
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
 	if !raw.Success {
@@ -110,38 +90,6 @@ func lookupIPWhois(client *http.Client, ip string) (*Info, error) {
 		City:    raw.City,
 		Org:     raw.Connection.Org,
 		Asn:     asnString(raw.Connection.ASN),
-	}, nil
-}
-
-func lookupIPApi(client *http.Client, ip string) (*Info, error) {
-	resp, err := client.Get(ipapiBase + ip + "?fields=status,message,country,regionName,city,lat,lon,org,as")
-	if err != nil {
-		return nil, fmt.Errorf("request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	var raw ipAPIResponse
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
-	if raw.Status != "success" {
-		return nil, fmt.Errorf("%s", raw.Message)
-	}
-
-	// Extract just the AS number from "AS15169 Google LLC"
-	asn := raw.As
-	if idx := strings.Index(asn, " "); idx > 0 {
-		asn = asn[:idx]
-	}
-
-	return &Info{
-		Lat:     raw.Lat,
-		Lng:     raw.Lon,
-		Country: raw.Country,
-		Area:    raw.RegionName,
-		City:    raw.City,
-		Org:     raw.Org,
-		Asn:     asn,
 	}, nil
 }
 

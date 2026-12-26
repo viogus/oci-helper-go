@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -167,6 +168,7 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var update telegram.Update
 	if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
 		jsonErr(w, "invalid body")
@@ -183,10 +185,18 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	allowedChat, _ := strconv.ParseInt(rawChatID, 10, 64)
 
 	var senderChat int64
+	var senderChatType string
 	if update.CallbackQuery != nil && update.CallbackQuery.Message != nil {
 		senderChat = update.CallbackQuery.Message.Chat.ID
+		senderChatType = update.CallbackQuery.Message.Chat.Type
 	} else if update.Message != nil {
 		senderChat = update.Message.Chat.ID
+		senderChatType = update.Message.Chat.Type
+	}
+	if senderChatType != "" && senderChatType != "private" {
+		log.Printf("[telegram] webhook: rejecting non-private chat %d (type=%s)", senderChat, senderChatType)
+		jsonOK(w, map[string]string{"status": "ignored"})
+		return
 	}
 
 	bot := telegram.New(token)
@@ -250,9 +260,10 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 
 		tgDefenseMu.Lock()
-		defenseSt, inDefense := tgDefenseStates[chatID]
+		defenseSt := tgDefenseStates[chatID]
+		inDefense := defenseSt != nil && defenseSt.Step == "cidr"
 		tgDefenseMu.Unlock()
-		if inDefense && defenseSt.Step == "cidr" {
+		if inDefense {
 			cidrs := parseCIDRList(text)
 			if len(cidrs) == 0 {
 				bot.SendMessage(chatID, "未识别到有效的 CIDR，请每行输入一个（例如 1.2.3.4/32）。")
@@ -260,11 +271,19 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			tgDefenseMu.Lock()
-			defenseSt.CIDRs = cidrs
-			defenseSt.Step = "confirm"
-			st := defenseSt
+			cur := tgDefenseStates[chatID]
+			if cur == nil || cur != defenseSt || cur.Step != "cidr" {
+				tgDefenseMu.Unlock()
+				bot.SendMessage(chatID, "会话已过期，请重新选择防御模式。")
+				jsonOK(w, map[string]string{"status": "ok"})
+				return
+			}
+			cur.CIDRs = cidrs
+			cur.Step = "confirm"
+			stCopy := *cur
+			stCopy.CIDRs = append([]string(nil), cur.CIDRs...)
 			tgDefenseMu.Unlock()
-			s.tgDefenseConfirm(bot, chatID, 0, st, false)
+			s.tgDefenseConfirm(bot, chatID, 0, stCopy, false)
 			jsonOK(w, map[string]string{"status": "ok"})
 			return
 		}
@@ -414,88 +433,42 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		logFile = os.Getenv("OCI_LOG_FILE")
 	}
 	if logFile != "" {
-		cleanPath, evalErr := filepath.EvalSymlinks(logFile)
-		if evalErr != nil {
-			cleanPath = filepath.Clean(logFile)
-		}
-		// Restrict to allowed directories to prevent symlink traversal.
-		allowed := []string{"/app/oci-helper/", "/var/log/", "/tmp/"}
-		allowed = append(allowed, filepath.Clean(s.cfg.KeysDir)+"/")
-		allowed = append(allowed, filepath.Dir(filepath.Clean(s.cfg.DBPath))+"/")
-		ok := false
-		for _, prefix := range allowed {
-			if strings.HasPrefix(cleanPath, prefix) {
-				ok = true
-				break
-			}
-		}
+		resolvedLog, ok := s.resolveAllowedLogFile(logFile)
 		if !ok {
 			jsonErr(w, "log file outside allowed directories")
 			return
 		}
-		fi, err := os.Stat(logFile)
-		if err == nil && fi.Size() > 10*1024*1024 {
-			f, err := os.Open(logFile)
-			if err == nil {
-				defer f.Close()
-				readSize := int64(1024 * 1024)
-				if readSize > fi.Size() {
-					readSize = fi.Size()
-				}
-				_, err = f.Seek(-readSize, 2)
-				if err != nil {
-					log.Printf("[logs] seek: %v", err)
-					// Seek failed, fall through to full-file read below.
-				} else {
-					buf := make([]byte, readSize)
-					n, _ := f.Read(buf)
-					lines := strings.Split(string(buf[:n]), "\n")
-					start := 0
-					if len(lines) > tail {
-						start = len(lines) - tail
-					}
-					jsonOK(w, map[string]interface{}{
-						"lines":     lines[start:],
-						"tail":      tail,
-						"file":      logFile,
-						"truncated": true,
-					})
-					return
-				}
-			}
-		}
-		data, err := os.ReadFile(logFile)
-		if err == nil {
-			lines := strings.Split(string(data), "\n")
-			start := 0
-			if len(lines) > tail {
-				start = len(lines) - tail
-			}
-			result := lines[start:]
-			jsonOK(w, map[string]interface{}{
-				"lines": result,
+		if lines, truncated, ok := readBoundedLogTail(resolvedLog, tail, 1<<20); ok {
+			resp := map[string]interface{}{
+				"lines": lines,
 				"tail":  tail,
 				"file":  logFile,
-			})
+			}
+			if truncated {
+				resp["truncated"] = true
+			}
+			jsonOK(w, resp)
 			return
 		}
 	}
 
-	// Fallback: try Docker-style location
-	altPaths := []string{"/proc/1/fd/1", "/var/log/oci-helper.log", "/app/oci-helper/oci-helper.log"}
+	// Fallback: try standard log locations with the same containment & size caps.
+	altPaths := []string{"/var/log/oci-helper.log", "/app/oci-helper/oci-helper.log"}
 	for _, p := range altPaths {
-		data, err := os.ReadFile(p)
-		if err == nil && len(data) > 0 {
-			lines := strings.Split(string(data), "\n")
-			start := 0
-			if len(lines) > tail {
-				start = len(lines) - tail
-			}
-			jsonOK(w, map[string]interface{}{
-				"lines": lines[start:],
+		resolvedAlt, ok := s.resolveAllowedLogFile(p)
+		if !ok {
+			continue
+		}
+		if lines, truncated, ok := readBoundedLogTail(resolvedAlt, tail, 1<<20); ok && len(lines) > 0 {
+			resp := map[string]interface{}{
+				"lines": lines,
 				"tail":  tail,
 				"file":  p,
-			})
+			}
+			if truncated {
+				resp["truncated"] = true
+			}
+			jsonOK(w, resp)
 			return
 		}
 	}
@@ -538,10 +511,14 @@ func (s *Server) handleIPInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	result, ok := s.cachedIPInfo(targetIP)
 	if !ok {
+		if s.geoLimiter != nil && !s.geoLimiter.allow() {
+			jsonErrStatus(w, "rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
 		var err error
 		result, err = geoip.Lookup(targetIP)
 		if err != nil {
-			info["error"] = err.Error()
+			info["error"] = "geolocation lookup failed"
 			jsonOK(w, info)
 			return
 		}
@@ -567,6 +544,10 @@ func (s *Server) handleDingTalkNotify(w http.ResponseWriter, r *http.Request) {
 	webhookURL, _ := s.store.GetConfig("dingtalk_webhook")
 	if webhookURL == "" {
 		jsonErr(w, "dingtalk_webhook not configured")
+		return
+	}
+	if err := validateDingTalkWebhook(webhookURL); err != nil {
+		jsonErr(w, "invalid dingtalk_webhook configuration")
 		return
 	}
 	var req struct {
@@ -607,6 +588,10 @@ func (s *Server) handleDingTalkTest(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, "dingtalk_webhook not configured")
 		return
 	}
+	if err := validateDingTalkWebhook(webhookURL); err != nil {
+		jsonErr(w, "invalid dingtalk_webhook configuration")
+		return
+	}
 	bot := dingtalk.New(webhookURL)
 	if err := bot.SendText("oci-helper DingTalk notification test"); err != nil {
 		s.apiErr(w, r, "dingtalk test failed: ", err)
@@ -643,12 +628,13 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	resp, err := httpClient.Get(url)
 	if err != nil {
-		jsonOK(w, map[string]string{"error": "failed to check updates: " + err.Error()})
+		s.logf(r, "update check failed: %v", err)
+		jsonOK(w, map[string]string{"error": "failed to check updates"})
 		return
 	}
 	defer resp.Body.Close()
 	var info releaseInfo
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info); err != nil {
 		jsonOK(w, map[string]string{"error": "failed to parse release info"})
 		return
 	}
@@ -723,11 +709,17 @@ func (s *Server) handleNotifyTest(w http.ResponseWriter, r *http.Request) {
 	results := map[string]string{}
 
 	if webhookURL, _ := s.store.GetConfig("dingtalk_webhook"); webhookURL != "" {
-		bot := dingtalk.New(webhookURL)
-		if err := bot.SendText("oci-helper notification test"); err != nil {
-			results["dingtalk"] = "failed: " + err.Error()
+		if err := validateDingTalkWebhook(webhookURL); err != nil {
+			s.logf(r, "dingtalk notify test rejected invalid webhook")
+			results["dingtalk"] = "invalid webhook"
 		} else {
-			results["dingtalk"] = "ok"
+			bot := dingtalk.New(webhookURL)
+			if err := bot.SendText("oci-helper notification test"); err != nil {
+				s.logf(r, "dingtalk notify test failed: %v", err)
+				results["dingtalk"] = "failed"
+			} else {
+				results["dingtalk"] = "ok"
+			}
 		}
 	}
 	if token, _ := s.store.GetConfig("telegram_token"); token != "" {
@@ -805,6 +797,10 @@ func (s *Server) handleCaptchaSend(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, "no notification channel configured")
 			return
 		}
+		if err := validateDingTalkWebhook(webhookURL); err != nil {
+			jsonErr(w, "invalid dingtalk_webhook configuration")
+			return
+		}
 		if reqTarget != "" && reqTarget != "dingtalk" {
 			jsonErrStatus(w, "captcha target does not match dingtalk", http.StatusForbidden)
 			return
@@ -818,14 +814,12 @@ func (s *Server) handleCaptchaSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Generate 6-digit code
-	var codeNum int64
 	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
 	if err != nil {
-		codeNum = time.Now().UnixNano() % 1000000
-	} else {
-		codeNum = n.Int64()
+		s.apiErr(w, r, "generate captcha failed", err)
+		return
 	}
-	code := fmt.Sprintf("%06d", codeNum)
+	code := fmt.Sprintf("%06d", n.Int64())
 	message := fmt.Sprintf("Your verification code is: %s (valid for 5 minutes)", code)
 
 	if err := send(message); err != nil {

@@ -27,6 +27,7 @@ import (
 type Session struct {
 	User      string    `json:"user"`
 	Role      string    `json:"role"`
+	Source    string    `json:"src,omitempty"` // "env", "db", "oauth", or ""
 	CSRFToken string    `json:"csrf"`
 	CreatedAt time.Time `json:"createdAt"`
 	// SessionID uniquely identifies this session so it can be revoked
@@ -55,6 +56,45 @@ type Service struct {
 	// cannot be replayed within its 30s validity window (we accept ±1 step).
 	totpMu   sync.Mutex
 	totpUsed map[string]int64
+
+	// Optional persistence and trust hooks wired by the HTTP server.
+	persistMu   sync.RWMutex
+	revokeFn    func(sid string, revokedAt int64) error
+	isRevokedFn func(sid string) (bool, error)
+	pruneFn     func(beforeUnix int64) error
+	validateFn  func(sess *Session) bool
+	trustedFn   func(r *http.Request) bool
+}
+
+// SetPersistence attaches persistent session revocation and dynamic validation
+// callbacks (e.g. checking user existence and per-user/global min_iat timestamps).
+func (s *Service) SetPersistence(revoke func(sid string, revokedAt int64) error, isRevoked func(sid string) (bool, error), prune func(beforeUnix int64) error, validate func(sess *Session) bool) {
+	s.persistMu.Lock()
+	s.revokeFn = revoke
+	s.isRevokedFn = isRevoked
+	s.pruneFn = prune
+	s.validateFn = validate
+	s.persistMu.Unlock()
+}
+
+// SetTrustedProxyFunc configures when X-Forwarded-Proto may be trusted for Secure cookies.
+func (s *Service) SetTrustedProxyFunc(fn func(r *http.Request) bool) {
+	s.persistMu.Lock()
+	s.trustedFn = fn
+	s.persistMu.Unlock()
+}
+
+func (s *Service) isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	s.persistMu.RLock()
+	fn := s.trustedFn
+	s.persistMu.RUnlock()
+	if fn == nil || !fn(r) {
+		return false
+	}
+	return r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
 // New creates an auth service. sessionKey may be nil, in which case a random
@@ -105,6 +145,13 @@ func (s *Service) cleanupRevoked() {
 				}
 			}
 			s.revokedMu.Unlock()
+
+			s.persistMu.RLock()
+			pruneFn := s.pruneFn
+			s.persistMu.RUnlock()
+			if pruneFn != nil {
+				_ = pruneFn(cutoff.Unix())
+			}
 
 			// TOTP replay entries are only useful while the step is inside the
 			// ±1-step window; prune anything older than ~10 minutes.
@@ -163,7 +210,14 @@ func (s *Service) ValidateCredentials(r *http.Request) (string, string, bool) {
 // SetLoginCookie creates a signed session and writes it as a cookie.
 // Use after credentials (and optionally MFA) have been validated.
 func (s *Service) SetLoginCookie(w http.ResponseWriter, r *http.Request, user, role string) {
-	sess := Session{User: user, Role: role, CSRFToken: randomToken(), CreatedAt: time.Now(), SessionID: randomToken()}
+	s.SetLoginCookieWithSource(w, r, user, role, "")
+}
+
+// SetLoginCookieWithSource records the authentication source ("env", "db",
+// "oauth") inside the signed session so server-side validation can reject
+// deleted DB users without breaking allowlisted OAuth or env-admin sessions.
+func (s *Service) SetLoginCookieWithSource(w http.ResponseWriter, r *http.Request, user, role, source string) {
+	sess := Session{User: user, Role: role, Source: source, CSRFToken: randomToken(), CreatedAt: time.Now(), SessionID: randomToken()}
 	data, err := json.Marshal(sess)
 	if err != nil {
 		http.Error(w, "Internal error", http.StatusInternalServerError)
@@ -180,7 +234,7 @@ func (s *Service) SetLoginCookie(w http.ResponseWriter, r *http.Request, user, r
 		Value:    base64.RawURLEncoding.EncodeToString(encrypted),
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   s.secureCookies && (r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"),
+		Secure:   s.secureCookies && s.isHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	}
@@ -210,15 +264,25 @@ func (s *Service) Logout(w http.ResponseWriter, r *http.Request) {
 	// every other user (including the admin), which any session holder could
 	// abuse as a denial-of-service.
 	if sess := s.GetSession(r); sess != nil && sess.SessionID != "" {
+		now := time.Now()
 		s.revokedMu.Lock()
-		s.revoked[sess.SessionID] = time.Now()
+		s.revoked[sess.SessionID] = now
 		s.revokedMu.Unlock()
+		s.persistMu.RLock()
+		revokeFn := s.revokeFn
+		s.persistMu.RUnlock()
+		if revokeFn != nil {
+			_ = revokeFn(sess.SessionID, now.Unix())
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:   sessionCookie,
-		Value:  "",
-		Path:   "/",
-		MaxAge: -1,
+		Name:     sessionCookie,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.secureCookies && s.isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
 	})
 }
 
@@ -258,6 +322,19 @@ func (s *Service) GetSession(r *http.Request) *Session {
 	_, isRevoked := s.revoked[sess.SessionID]
 	s.revokedMu.Unlock()
 	if isRevoked {
+		return nil
+	}
+	s.persistMu.RLock()
+	isRevokedFn := s.isRevokedFn
+	validateFn := s.validateFn
+	s.persistMu.RUnlock()
+	if isRevokedFn != nil {
+		revoked, err := isRevokedFn(sess.SessionID)
+		if err != nil || revoked {
+			return nil
+		}
+	}
+	if validateFn != nil && !validateFn(&sess) {
 		return nil
 	}
 	return &sess

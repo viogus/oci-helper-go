@@ -217,6 +217,9 @@ func (s *Server) handleTGCallback(bot *telegram.Bot, chatID int64, messageID int
 		tgMFAMu.Lock()
 		delete(tgMFAStates, chatID)
 		tgMFAMu.Unlock()
+		tgSSHMu.Lock()
+		delete(tgSSHStates, chatID)
+		tgSSHMu.Unlock()
 		_ = bot.DeleteMessage(chatID, messageID)
 
 	case action == "status":
@@ -246,14 +249,19 @@ func (s *Server) handleTGCallback(bot *telegram.Bot, chatID int64, messageID int
 		tgAIWaitingMu.Unlock()
 		tgSend(bot, chatID, messageID, "Send me your question. Reply /cancel to stop.", nil)
 
-	case action == "mfa":
+	case action == "mfa" && len(parts) == 1:
 		s.tgMFAMenu(bot, chatID, messageID)
 	case action == "mfa" && len(parts) >= 2 && parts[1] == "enable":
+		if enabled, _ := s.store.GetConfig("mfa_enabled"); enabled == "true" {
+			tgSend(bot, chatID, messageID, "MFA 已启用，请先通过验证码关闭后再重新设置。", nil)
+			return
+		}
 		secret := auth.GenerateMFA()
-		s.setConfig("mfa_secret", secret)
 		s.setConfig("mfa_enabled", "false")
+		s.setConfig("mfa_secret", secret)
+		s.audit(0, "mfa:setup", "telegram", nil)
 		uri := auth.TOTPURI(secret, s.cfg.Username, "oci-helper")
-		tgSend(bot, chatID, messageID, fmt.Sprintf("MFA 密钥:\n%s\n\nURI:\n%s\n\n启用后需要输入一次验证码。", secret, uri), nil)
+		tgSend(bot, chatID, messageID, fmt.Sprintf("MFA 密钥已生成，请使用 Web 面板 /settings 验证并启用：\n\nURI:\n%s", uri), nil)
 	case action == "mfa" && len(parts) >= 2 && parts[1] == "disable":
 		tgMFAMu.Lock()
 		tgMFAStates[chatID] = true
@@ -262,7 +270,7 @@ func (s *Server) handleTGCallback(bot *telegram.Bot, chatID int64, messageID int
 
 	case action == "create" && len(parts) == 1:
 		s.tgCreateTenantList(bot, chatID, messageID)
-	case action == "create" && len(parts) >= 2 && parts[1] == "tenant":
+	case action == "create" && len(parts) >= 3 && parts[1] == "tenant":
 		tenantID, _ := strconv.ParseInt(parts[2], 10, 64)
 		tgCreateMu.Lock()
 		tgCreateStates[chatID] = &tgCreateState{TenantID: tenantID, Step: "arch"}
@@ -301,43 +309,63 @@ func (s *Server) handleTGCallback(bot *telegram.Bot, chatID int64, messageID int
 	case action == "defense" && len(parts) >= 3 && parts[1] == "tenant":
 		tenantID, _ := strconv.ParseInt(parts[2], 10, 64)
 		tgDefenseMu.Lock()
-		tgDefenseStates[chatID] = &tgDefenseState{Step: "vcn", TenantID: tenantID}
+		tgDefenseStates[chatID] = &tgDefenseState{Step: "vcn", TenantID: tenantID, Disable: false}
 		tgDefenseMu.Unlock()
 		s.tgDefenseVcnList(bot, chatID, messageID, tenantID, false)
 	case action == "defense" && len(parts) >= 4 && parts[1] == "vcn":
 		tenantID, _ := strconv.ParseInt(parts[2], 10, 64)
-		vcnID := parts[3]
+		idx, idxErr := strconv.Atoi(parts[3])
 		tgDefenseMu.Lock()
-		tgDefenseStates[chatID] = &tgDefenseState{Step: "cidr", TenantID: tenantID, VcnID: vcnID}
+		st := tgDefenseStates[chatID]
+		vcnID := ""
+		if st != nil && !st.Disable && st.Step == "vcn" && st.TenantID == tenantID && idxErr == nil && idx >= 0 && idx < len(st.VcnList) {
+			vcnID = st.VcnList[idx]
+			st.Step = "cidr"
+			st.VcnID = vcnID
+		}
 		tgDefenseMu.Unlock()
+		if vcnID == "" {
+			tgSend(bot, chatID, messageID, "会话已过期，请重新选择 VCN。", nil)
+			return
+		}
 		tgSend(bot, chatID, messageID, "🛡 请输入要封禁的 CIDR，每行一个（例如 1.2.3.4/32）。", nil)
 	case action == "defense" && len(parts) >= 3 && parts[1] == "confirm":
 		tenantID, _ := strconv.ParseInt(parts[2], 10, 64)
-		vcnID := parts[3]
-		s.tgDefenseEnableDo(bot, chatID, messageID, callbackID, tenantID, vcnID)
+		s.tgDefenseEnableDo(bot, chatID, messageID, callbackID, tenantID)
 
 	// ── Defense disable flow (tenant -> VCN -> confirm) ──
 	// (specific sub-cases MUST precede the generic "disable" case)
 	case action == "defense" && len(parts) >= 4 && parts[1] == "disable" && parts[2] == "tenant":
 		tenantID, _ := strconv.ParseInt(parts[3], 10, 64)
 		tgDefenseMu.Lock()
-		tgDefenseStates[chatID] = &tgDefenseState{Step: "vcn", TenantID: tenantID}
+		tgDefenseStates[chatID] = &tgDefenseState{Step: "vcn", TenantID: tenantID, Disable: true}
 		tgDefenseMu.Unlock()
 		s.tgDefenseVcnList(bot, chatID, messageID, tenantID, true)
 	case action == "defense" && len(parts) >= 5 && parts[1] == "disable" && parts[2] == "vcn":
 		tenantID, _ := strconv.ParseInt(parts[3], 10, 64)
-		vcnID := parts[4]
+		idx, idxErr := strconv.Atoi(parts[4])
 		tgDefenseMu.Lock()
-		tgDefenseStates[chatID] = &tgDefenseState{Step: "confirm", TenantID: tenantID, VcnID: vcnID}
 		st := tgDefenseStates[chatID]
+		var stCopy tgDefenseState
+		ok := false
+		if st != nil && st.Disable && st.Step == "vcn" && st.TenantID == tenantID && idxErr == nil && idx >= 0 && idx < len(st.VcnList) {
+			st.Step = "confirm"
+			st.VcnID = st.VcnList[idx]
+			stCopy = *st
+			stCopy.CIDRs = append([]string(nil), st.CIDRs...)
+			ok = true
+		}
 		tgDefenseMu.Unlock()
-		s.tgDefenseConfirm(bot, chatID, messageID, st, true)
-	case action == "defense" && len(parts) >= 5 && parts[1] == "disable" && parts[2] == "confirm":
+		if !ok {
+			tgSend(bot, chatID, messageID, "会话已过期，请重新选择 VCN。", nil)
+			return
+		}
+		s.tgDefenseConfirm(bot, chatID, messageID, stCopy, true)
+	case action == "defense" && len(parts) >= 4 && parts[1] == "disable" && parts[2] == "confirm":
 		tenantID, _ := strconv.ParseInt(parts[3], 10, 64)
-		vcnID := parts[4]
-		s.tgDefenseDisableDo(bot, chatID, messageID, callbackID, tenantID, vcnID)
+		s.tgDefenseDisableDo(bot, chatID, messageID, callbackID, tenantID)
 	case action == "defense" && len(parts) >= 2 && parts[1] == "disable":
-		s.tgDefenseTenantList(bot, chatID, messageID)
+		s.tgDefenseTenantListMode(bot, chatID, messageID, true)
 
 	// ── Blacklist ──
 	case action == "blacklist" && len(parts) == 1:
@@ -365,12 +393,8 @@ func (s *Server) handleTGCallback(bot *telegram.Bot, chatID int64, messageID int
 	case action == "sshkeys" && len(parts) >= 2 && parts[1] == "generate":
 		s.tgSSHKeyGenerate(bot, chatID, messageID)
 
-	// ── Backup ──
-	case action == "backup":
-		s.tgBackupTrigger(bot, chatID, messageID)
-
 	// ── VNC ──
-	case action == "vnc":
+	case action == "vnc" && len(parts) == 1:
 		instances, _ := s.store.ListInstances(0)
 		var rows [][]telegram.InlineKeyboardButton
 		for i, inst := range instances {
@@ -479,7 +503,7 @@ func (s *Server) handleTGCallback(bot *telegram.Bot, chatID int64, messageID int
 	// ── SSH management (Java parity: /ssh_config + /ssh) ──
 	case action == "ssh" && len(parts) == 1:
 		s.tgSSHManagement(bot, chatID, messageID)
-	case action == "ssh" && len(parts) >= 3 && parts[1] == "remove":
+	case action == "ssh" && len(parts) >= 2 && parts[1] == "remove":
 		sshConnsMu.Lock()
 		delete(tgSSHConnections, chatID)
 		sshConnsMu.Unlock()
@@ -546,9 +570,9 @@ func (s *Server) tgCreateRespond(bot *telegram.Bot, chatID int64, text string) {
 		disk, _ := strconv.ParseInt(parts[2], 10, 64)
 		count, _ := strconv.Atoi(parts[3])
 		interval, _ := strconv.Atoi(parts[4])
-		if ocpu <= 0 || mem <= 0 || disk <= 0 || count <= 0 || interval < 30 {
+		if ocpu <= 0 || mem <= 0 || disk <= 0 || count <= 0 || count > 50 || interval < 30 {
 			tgCreateMu.Unlock()
-			bot.SendMessage(chatID, "配置数值不合法，请重新输入")
+			bot.SendMessage(chatID, "配置数值不合法（数量需 1-50，间隔 >= 30），请重新输入")
 			return
 		}
 		st.OCPUs, st.MemoryGB, st.Disk, st.Count, st.Interval = ocpu, mem, disk, count, interval
@@ -630,6 +654,10 @@ func (s *Server) tgMFADisable(bot *telegram.Bot, chatID int64, code string) {
 	tgMFAMu.Lock()
 	delete(tgMFAStates, chatID)
 	tgMFAMu.Unlock()
+	if !s.mfaLimiter.allow("tg|global") {
+		bot.SendMessage(chatID, "尝试次数过多，请稍后再试。")
+		return
+	}
 	s.mfaCacheMu.RLock()
 	secret := s.mfaCache.secret
 	s.mfaCacheMu.RUnlock()
@@ -638,6 +666,7 @@ func (s *Server) tgMFADisable(bot *telegram.Bot, chatID int64, code string) {
 		return
 	}
 	s.setConfig("mfa_enabled", "false")
+	s.audit(0, "mfa:disabled", "telegram", nil)
 	bot.SendMessage(chatID, "MFA 已关闭。")
 }
 
@@ -697,6 +726,9 @@ func (s *Server) tgPerformAction(bot *telegram.Bot, chatID int64, messageID int,
 	if err != nil {
 		_ = bot.AnswerCallbackQuery(callbackID, "OCI client error")
 		return
+	}
+	if inst.Region != "" {
+		client.SetRegion(inst.Region)
 	}
 	parts := strings.SplitN(inst.OCID, ":", 2)
 	ocid := parts[len(parts)-1]
@@ -1004,6 +1036,9 @@ func (s *Server) tgTrafficQuery(bot *telegram.Bot, chatID int64, messageID int, 
 		tgSend(bot, chatID, messageID, fmt.Sprintf("OCI client error: %v", err), &kb)
 		return
 	}
+	if inst.Region != "" {
+		client.SetRegion(inst.Region)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -1201,14 +1236,18 @@ func (s *Server) tgLogTail(bot *telegram.Bot, chatID int64, messageID int) {
 		tgSend(bot, chatID, messageID, "Log file not configured. Set OCI_LOG_FILE env variable.", &kb)
 		return
 	}
-	f, err := os.Open(logFile)
-	if err != nil {
+	resolvedLog, ok := s.resolveAllowedLogFile(logFile)
+	if !ok {
 		kb := tgMainKeyboard()
-		tgSend(bot, chatID, messageID, fmt.Sprintf("Cannot open log file: %v", err), &kb)
+		tgSend(bot, chatID, messageID, "Log file outside allowed directories.", &kb)
 		return
 	}
-	defer f.Close()
-	lines := readLastNLines(f, 20)
+	lines, _, ok := readBoundedLogTail(resolvedLog, 20, 1<<20)
+	if !ok {
+		kb := tgMainKeyboard()
+		tgSend(bot, chatID, messageID, "Cannot open log file.", &kb)
+		return
+	}
 	text := "\U0001f4dc Recent Logs (last 20 lines)\n\n"
 	if len(lines) == 0 {
 		text += "(empty)"

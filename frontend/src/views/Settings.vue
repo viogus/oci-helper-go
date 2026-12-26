@@ -169,7 +169,7 @@
           <div class="setting-row">
             <el-input
               v-model="config.google_allowed_emails"
-              placeholder="Comma-separated emails; empty = allow any Google account"
+              placeholder="Comma-separated emails; empty = deny all Google logins"
               :disabled="saving"
             />
             <el-button
@@ -352,7 +352,7 @@
       </div>
       <el-alert
         v-if="updateInfo"
-        :title="'Latest: ' + updateInfo.tag_name"
+        :title="'Latest: ' + (updateInfo.latest || updateInfo.tag_name)"
         :description="updateInfo.body || 'Release available'"
         type="success"
         :closable="false"
@@ -406,12 +406,31 @@
       show-icon
       style="margin-top: 12px;"
     />
+
+    <!-- MFA Setup Dialog -->
+    <el-dialog v-model="mfaDialogVisible" title="Enable MFA" width="460px" :close-on-click-modal="false">
+      <el-form label-position="top">
+        <el-form-item label="Secret">
+          <el-input :model-value="mfaSetup.secret" readonly />
+        </el-form-item>
+        <el-form-item label="OTPAuth URI">
+          <el-input :model-value="mfaSetup.uri" type="textarea" :rows="2" readonly />
+        </el-form-item>
+        <el-form-item label="6-Digit Verification Code" required>
+          <el-input v-model="mfaSetup.code" maxlength="6" placeholder="123456" @keyup.enter="confirmEnableMFA" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="mfaDialogVisible = false">Cancel</el-button>
+        <el-button type="primary" :loading="saving" @click="confirmEnableMFA">Verify &amp; Enable</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { get, post } from '../api/index.js'
 import { useAuthStore } from '../stores/auth.js'
 
@@ -497,10 +516,67 @@ async function saveSetting(key, value) {
   }
 }
 
+const mfaDialogVisible = ref(false)
+const mfaSetup = reactive({ secret: '', uri: '', code: '' })
+
 async function toggleMFA() {
-  const newVal = config.mfa_enabled === 'true' ? 'false' : 'true'
-  await saveSetting('mfa_enabled', newVal)
-  config.mfa_enabled = newVal
+  if (config.mfa_enabled === 'true') {
+    let code = ''
+    try {
+      const { value } = await ElMessageBox.prompt(
+        'Enter the current 6-digit TOTP code to disable MFA:',
+        'Disable MFA',
+        { confirmButtonText: 'Disable', cancelButtonText: 'Cancel', inputPlaceholder: '6-digit code' }
+      )
+      code = (value || '').trim()
+    } catch {
+      return
+    }
+    if (!code) return
+    saving.value = true
+    try {
+      await post('/mfa/disable', { code })
+      config.mfa_enabled = 'false'
+      ElMessage.success('MFA disabled')
+    } catch (e) {
+      ElMessage.error(e.response?.data?.error || 'Failed to disable MFA')
+    } finally {
+      saving.value = false
+    }
+    return
+  }
+
+  saving.value = true
+  try {
+    const res = await post('/mfa/setup')
+    mfaSetup.secret = res.secret || ''
+    mfaSetup.uri = res.uri || ''
+    mfaSetup.code = ''
+    mfaDialogVisible.value = true
+  } catch (e) {
+    ElMessage.error(e.response?.data?.error || 'Failed to initialize MFA')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function confirmEnableMFA() {
+  const code = (mfaSetup.code || '').trim()
+  if (!code) {
+    ElMessage.warning('Enter the 6-digit verification code')
+    return
+  }
+  saving.value = true
+  try {
+    await post('/mfa/verify', { code })
+    config.mfa_enabled = 'true'
+    mfaDialogVisible.value = false
+    ElMessage.success('MFA enabled')
+  } catch (e) {
+    ElMessage.error(e.response?.data?.error || 'Invalid verification code')
+  } finally {
+    saving.value = false
+  }
 }
 
 async function handleTestAll() {
@@ -532,6 +608,10 @@ async function handleCheckUpdate() {
   updateInfo.value = null
   try {
     const res = await get('/update/check')
+    if (res?.error) {
+      ElMessage.warning(res.error)
+      return
+    }
     updateInfo.value = res
     ElMessage.success('Update check complete')
   } catch (e) {
@@ -555,7 +635,9 @@ async function handleUpdateNow() {
 
 onMounted(() => {
   loadConfig()
-  loadBlacklist()
+  if (authStore.user?.role === 'admin') {
+    loadBlacklist()
+  }
 })
 </script>
 

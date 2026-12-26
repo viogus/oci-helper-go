@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/viogus/oci-helper-go/internal/auth"
 	"github.com/viogus/oci-helper-go/internal/db"
@@ -60,6 +61,10 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		if req.Role == "" {
 			req.Role = "user"
 		}
+		if req.Role != "admin" && req.Role != "user" {
+			jsonErr(w, "role must be admin or user")
+			return
+		}
 		u := &db.User{
 			Username:     req.Username,
 			PasswordHash: string(hash),
@@ -104,12 +109,21 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodDelete:
 		if action == "mfa" || action == "mfa-device" {
-			// Clear MFA for user
+			// Intentional admin break-glass recovery for lost authenticator devices:
+			// force re-authentication and record the acting admin in audit log.
+			target, _ := s.store.GetUserByID(id)
 			if err := s.store.UpdateUserMFA(id, "", false); err != nil {
 				s.apiErr(w, r, "clear mfa: ", err)
 				return
 			}
-			s.audit(0, "user:mfa:clear", strconv.FormatInt(id, 10), r)
+			if target != nil {
+				s.setConfig("user_session_min_iat_"+target.Username, strconv.FormatInt(time.Now().UnixNano(), 10))
+			}
+			actingUser := ""
+			if sess := s.auth.GetSession(r); sess != nil {
+				actingUser = sess.User
+			}
+			s.audit(0, "user:mfa:clear", "target="+strconv.FormatInt(id, 10)+" by="+actingUser, r)
 			jsonOK(w, map[string]string{"status": "ok"})
 			return
 		}
@@ -125,6 +139,11 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 				jsonErr(w, "password required")
 				return
 			}
+			u, err := s.store.GetUserByID(id)
+			if err != nil || u == nil {
+				jsonErr(w, "user not found")
+				return
+			}
 			hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 			if err != nil {
 				s.apiErr(w, r, "hash: ", err)
@@ -134,11 +153,13 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 				s.apiErr(w, r, "update password: ", err)
 				return
 			}
+			s.setConfig("user_session_min_iat_"+u.Username, strconv.FormatInt(time.Now().UnixNano(), 10))
 			s.audit(0, "user:password:reset", strconv.FormatInt(id, 10), r)
 			jsonOK(w, map[string]string{"status": "ok"})
 			return
 		}
 		if action == "" {
+			target, _ := s.store.GetUserByID(id)
 			deleted, err := s.store.DeleteUserIfNotLastAdmin(id)
 			if err != nil {
 				s.apiErr(w, r, "delete user: ", err)
@@ -147,10 +168,12 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 			if !deleted {
 				// Distinguish "not found" (kept idempotent) from the last-admin
 				// guard so the UI can show a useful message.
-				if u, _ := s.store.GetUserByID(id); u != nil && u.Role == "admin" {
+				if target != nil && target.Role == "admin" {
 					jsonErr(w, "cannot delete the last admin user")
 					return
 				}
+			} else if target != nil {
+				s.setConfig("user_session_min_iat_"+target.Username, strconv.FormatInt(time.Now().UnixNano(), 10))
 			}
 			s.audit(0, "user:delete", strconv.FormatInt(id, 10), r)
 			jsonOK(w, map[string]string{"status": "ok"})
@@ -166,6 +189,20 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 				jsonErr(w, "user not found")
 				return
 			}
+			if u.MFAEnabled && u.MFASecret != "" {
+				if !s.mfaLimiter.allow(extractIP(r) + "|user:" + strconv.FormatInt(id, 10)) {
+					jsonErrStatus(w, "too many MFA attempts, try again later", http.StatusTooManyRequests)
+					return
+				}
+				var req struct {
+					Code string `json:"code"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if !s.auth.ValidateTOTP("user:"+u.Username, u.MFASecret, req.Code) {
+					jsonErr(w, "valid current TOTP code required to reset MFA")
+					return
+				}
+			}
 			secret := auth.GenerateMFA()
 			if err := s.store.UpdateUserMFA(id, secret, false); err != nil {
 				s.apiErr(w, r, "save mfa secret: ", err)
@@ -177,6 +214,10 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 			return
 
 		case "mfa/verify":
+			if !s.mfaLimiter.allow(extractIP(r) + "|user:" + strconv.FormatInt(id, 10)) {
+				jsonErrStatus(w, "too many MFA attempts, try again later", http.StatusTooManyRequests)
+				return
+			}
 			var req struct {
 				Code string `json:"code"`
 			}
@@ -206,6 +247,10 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 			return
 
 		case "mfa/disable":
+			if !s.mfaLimiter.allow(extractIP(r) + "|user:" + strconv.FormatInt(id, 10)) {
+				jsonErrStatus(w, "too many MFA attempts, try again later", http.StatusTooManyRequests)
+				return
+			}
 			var req struct {
 				Code string `json:"code"`
 			}

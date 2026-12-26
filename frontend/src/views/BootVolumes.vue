@@ -356,7 +356,7 @@ async function handleShrink(volume) {
     const res = await post('/instances/auto-rescue', {
       tenant_id: tenantId.value,
       instance_id: instanceId
-    })
+    }, { timeout: 620000 })
     if (res.steps) {
       const lastStep = res.steps[res.steps.length - 1]
       if (res.final_alive) {

@@ -58,6 +58,10 @@ func (s *Server) handleRecurringTasks(w http.ResponseWriter, r *http.Request) {
 		if req.IntervalSeconds < 30 {
 			req.IntervalSeconds = 60
 		}
+		if req.CreateNumbers > 50 {
+			jsonErr(w, "create_numbers must be <= 50")
+			return
+		}
 		if req.CreateNumbers < 1 {
 			req.CreateNumbers = 1
 		}
@@ -123,6 +127,16 @@ func (s *Server) handleRecurringTaskByID(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		req.ID = id
+		if req.IntervalSeconds < 30 {
+			req.IntervalSeconds = 60
+		}
+		if req.CreateNumbers < 1 {
+			req.CreateNumbers = 1
+		}
+		if req.CreateNumbers > 50 {
+			jsonErr(w, "create_numbers must be <= 50")
+			return
+		}
 		// An empty (or still-masked) password means "keep the current one" so a
 		// UI that shows a redacted value cannot wipe the stored password.
 		if req.RootPassword == "" || strings.Contains(req.RootPassword, "***") {
@@ -234,7 +248,11 @@ func (s *Server) runCreateTask(task db.CreateTask) {
 	} else {
 		task.Region = tenant.Region
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	parentCtx := s.stopCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 20*time.Minute)
 	defer cancel()
 
 	shape := ociclient.TaskShapeForArchitecture(task.Architecture)
@@ -279,11 +297,21 @@ func (s *Server) runCreateTask(task db.CreateTask) {
 	remaining := task.CreateNumbers
 	success := 0
 	authFailure := false
+adLoop:
 	for _, ad := range ads {
-		if ad.Name == nil || remaining <= 0 {
+		if remaining <= 0 || authFailure {
+			break
+		}
+		if ad.Name == nil {
 			continue
 		}
-		for i := 0; i < remaining; i++ {
+		toTry := remaining
+		for i := 0; i < toTry && remaining > 0; i++ {
+			select {
+			case <-ctx.Done():
+				break adLoop
+			default:
+			}
 			displayName := fmt.Sprintf("%s-%s-%d", task.OperationSystem, tenant.Name, time.Now().UnixNano()/1e6)
 			inst, err := client.LaunchTaskInstance(ctx, *ad.Name, shape, *image.Id, *subnet.Id,
 				displayName, float32(task.OCPUs), float32(task.MemoryGB), task.Disk, task.RootPassword)

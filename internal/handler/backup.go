@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -14,13 +15,18 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
 
 	"golang.org/x/crypto/pbkdf2"
 
 	"github.com/viogus/oci-helper-go/internal/db"
+	"github.com/viogus/oci-helper-go/internal/oci"
 )
 
 type backupData struct {
+	Version       int                     `json:"version,omitempty"`
 	Tenants       []dbTenant              `json:"tenants"`
 	Instances     []dbInstance            `json:"instances"`
 	Config        []dbConfig              `json:"config"`
@@ -38,15 +44,15 @@ type backupData struct {
 
 // lightweight copies to avoid import cycle (handler already imports db)
 type dbTenant struct {
-	ID                                                                int64
-	Name, UserOCID, TenancyOCID, Region, Fingerprint, KeyFile, Status string
+	ID                                                                                                    int64
+	Name, UserOCID, TenancyOCID, Region, Fingerprint, KeyFile, Status, AccountStatus, HomeRegion, Subscribed string
 }
 
 type dbInstance struct {
-	ID, Name, OCID, Shape, State, PublicIP, PrivateIP, Region, AvailabilityDomain, FaultDomain, ImageID, SubnetID string
-	TenantID                                                                                                      int64
-	OCPU, MemoryGB                                                                                                float64
-	BootVolumeGB                                                                                                  int64
+	ID, Name, OCID, Shape, State, PublicIP, PrivateIP, Region, AvailabilityDomain, FaultDomain, ImageID, SubnetID, DNSLastIP string
+	TenantID                                                                                                                 int64
+	OCPU, MemoryGB                                                                                                           float64
+	BootVolumeGB                                                                                                             int64
 }
 
 type dbConfig struct {
@@ -85,7 +91,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	store := s.store.WithContext(r.Context())
-	data := backupData{}
+	data := backupData{Version: 2}
 
 	tenants, err := store.ListTenants()
 	if err != nil {
@@ -96,6 +102,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		data.Tenants = append(data.Tenants, dbTenant{
 			ID: t.ID, Name: t.Name, UserOCID: t.UserOCID, TenancyOCID: t.TenancyOCID,
 			Region: t.Region, Fingerprint: t.Fingerprint, KeyFile: t.KeyFile, Status: t.Status,
+			AccountStatus: t.AccountStatus, HomeRegion: t.HomeRegion, Subscribed: t.Subscribed,
 		})
 	}
 
@@ -109,7 +116,8 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 			ID: i.ID, Name: i.Name, OCID: i.OCID, Shape: i.Shape,
 			State: i.State, PublicIP: i.PublicIP, PrivateIP: i.PrivateIP, Region: i.Region,
 			AvailabilityDomain: i.AvailabilityDomain, FaultDomain: i.FaultDomain, ImageID: i.ImageID, SubnetID: i.SubnetID,
-			TenantID: i.TenantID, OCPU: i.OCPU, MemoryGB: i.MemoryGB, BootVolumeGB: i.BootVolumeGB,
+			DNSLastIP: i.DNSLastIP,
+			TenantID:  i.TenantID, OCPU: i.OCPU, MemoryGB: i.MemoryGB, BootVolumeGB: i.BootVolumeGB,
 		})
 	}
 
@@ -120,6 +128,10 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, c := range configList {
+		if db.IsSensitiveConfigKey(c.Key) && db.HasEncryptedPrefix(c.Value) {
+			jsonErr(w, "backup aborted: stored secrets could not be decrypted with the active encryption key")
+			return
+		}
 		data.Config = append(data.Config, dbConfig{Key: c.Key, Value: c.Value})
 	}
 
@@ -130,18 +142,27 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, u := range users {
 		// Re-read full rows so password hashes and MFA secrets survive
-		// backup/restore.
+		// backup/restore. Abort on error instead of silently omitting a user.
 		full, err := store.GetUserByUsername(u.Username)
-		if err == nil && full != nil {
-			data.Users = append(data.Users, dbUser{
-				Username:     full.Username,
-				PasswordHash: full.PasswordHash,
-				Role:         full.Role,
-				MFASecret:    full.MFASecret,
-				Email:        full.Email,
-				MFAEnabled:   full.MFAEnabled,
-			})
+		if err != nil {
+			s.apiErr(w, r, "get user: ", err)
+			return
 		}
+		if full == nil {
+			continue
+		}
+		if db.HasEncryptedPrefix(full.MFASecret) {
+			jsonErr(w, "backup aborted: stored user MFA secret could not be decrypted with the active encryption key")
+			return
+		}
+		data.Users = append(data.Users, dbUser{
+			Username:     full.Username,
+			PasswordHash: full.PasswordHash,
+			Role:         full.Role,
+			MFASecret:    full.MFASecret,
+			Email:        full.Email,
+			MFAEnabled:   full.MFAEnabled,
+		})
 	}
 	// A failed table read must abort the backup — silently exporting an
 	// empty table produces a backup that restores as partial data loss.
@@ -149,14 +170,37 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		s.apiErr(w, r, "list cf configs: ", err)
 		return
 	}
+	for _, cfg := range data.CfCfgs {
+		if db.HasEncryptedPrefix(cfg.Token) || db.HasEncryptedPrefix(cfg.APIKey) {
+			jsonErr(w, "backup aborted: stored Cloudflare credentials could not be decrypted with the active encryption key")
+			return
+		}
+	}
 	if data.IpData, err = store.ListIpData(0, ""); err != nil {
 		s.apiErr(w, r, "list ip data: ", err)
 		return
 	}
-	if data.SSHKeys, err = store.ListSSHKeys(0); err != nil {
+	sshKeys, err := store.ListSSHKeysWithPrivate()
+	if err != nil {
 		s.apiErr(w, r, "list ssh keys: ", err)
 		return
 	}
+	encKey, err := s.getSSHEncryptionKey()
+	if err != nil {
+		s.apiErr(w, r, "load ssh encryption key: ", err)
+		return
+	}
+	for i := range sshKeys {
+		if sshKeys[i].PrivateKey != "" {
+			plainKey, decErr := decryptSSHPrivateKey(encKey, sshKeys[i].PrivateKey)
+			if decErr != nil {
+				s.apiErr(w, r, "decrypt ssh key: ", decErr)
+				return
+			}
+			sshKeys[i].PrivateKey = string(plainKey)
+		}
+	}
+	data.SSHKeys = sshKeys
 	if data.InstancePlans, err = store.ListInstancePlans(0); err != nil {
 		s.apiErr(w, r, "list instance plans: ", err)
 		return
@@ -165,7 +209,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		s.apiErr(w, r, "list stock alerts: ", err)
 		return
 	}
-	if data.Tasks, err = store.ListTasks(); err != nil {
+	if data.Tasks, err = store.ListAllTasks(); err != nil {
 		s.apiErr(w, r, "list tasks: ", err)
 		return
 	}
@@ -173,20 +217,31 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		s.apiErr(w, r, "list recurring tasks: ", err)
 		return
 	}
+	for _, ct := range data.CreateTasks {
+		if db.HasEncryptedPrefix(ct.RootPassword) {
+			jsonErr(w, "backup aborted: stored recurring task secret could not be decrypted with the active encryption key")
+			return
+		}
+	}
 	if data.DNGBindings, err = store.ListInstanceDNSBindings(""); err != nil {
 		s.apiErr(w, r, "list dns bindings: ", err)
 		return
 	}
-	if entries, err := os.ReadDir(s.cfg.KeysDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			content, err := os.ReadFile(filepath.Join(s.cfg.KeysDir, e.Name()))
-			if err == nil {
-				data.KeyFiles = append(data.KeyFiles, dbKeyFile{Name: e.Name(), Content: content})
-			}
+	entries, rdErr := os.ReadDir(s.cfg.KeysDir)
+	if rdErr != nil && !os.IsNotExist(rdErr) {
+		s.apiErr(w, r, "read keys dir: ", rdErr)
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
 		}
+		content, rfErr := os.ReadFile(filepath.Join(s.cfg.KeysDir, e.Name()))
+		if rfErr != nil {
+			s.apiErr(w, r, "read key file: ", rfErr)
+			return
+		}
+		data.KeyFiles = append(data.KeyFiles, dbKeyFile{Name: e.Name(), Content: content})
 	}
 
 	plain, err := json.Marshal(data)
@@ -259,74 +314,226 @@ func (s *Server) restoreDataCtx(ctx context.Context, password, data string) (int
 		return 0, 0, fmt.Errorf("invalid backup: %w", err)
 	}
 
+	// Validate key filenames BEFORE mutating the database.
+	for _, kf := range payload.KeyFiles {
+		if kf.Name == "" {
+			continue
+		}
+		if kf.Name == "." || kf.Name == ".." || filepath.Base(kf.Name) != kf.Name || strings.ContainsAny(kf.Name, `/\`+"\x00") {
+			return 0, 0, fmt.Errorf("restore key file %q: invalid name", kf.Name)
+		}
+	}
+
+	// Resolve backup's own ssh_key_encryption_key (for legacy v1 backups whose
+	// SSH private keys are stored ciphertext rather than plaintext inside the
+	// password-encrypted archive) and the target key that will be active after commit.
+	var backupKey []byte
+	for _, c := range payload.Config {
+		if c.Key == "ssh_key_encryption_key" {
+			if decoded, err := base64.StdEncoding.DecodeString(c.Value); err == nil && len(decoded) == 32 {
+				backupKey = decoded
+			}
+			break
+		}
+	}
+	var targetKey []byte
+	if s.cfg.SSHEncryptionKey != "" {
+		if decoded, err := base64.StdEncoding.DecodeString(s.cfg.SSHEncryptionKey); err == nil && len(decoded) == 32 {
+			targetKey = decoded
+		}
+	}
+	if len(targetKey) != 32 && len(backupKey) == 32 {
+		targetKey = append([]byte(nil), backupKey...)
+	}
+	if len(targetKey) != 32 {
+		targetKey = make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, targetKey); err != nil {
+			return 0, 0, fmt.Errorf("generate target key: %w", err)
+		}
+	}
+	// Always synchronize EVERY ssh_key_encryption_key entry in payload.Config to
+	// targetKey so duplicate entries can never overwrite targetKey on restore.
+	encodedTargetKey := base64.StdEncoding.EncodeToString(targetKey)
+	foundKeyCfg := false
+	for i := range payload.Config {
+		if payload.Config[i].Key == "ssh_key_encryption_key" {
+			payload.Config[i].Value = encodedTargetKey
+			foundKeyCfg = true
+		}
+	}
+	if !foundKeyCfg {
+		payload.Config = append(payload.Config, dbConfig{Key: "ssh_key_encryption_key", Value: encodedTargetKey})
+	}
+
+	// Normalize mfa_enabled without mfa_secret inside the payload (updating all
+	// duplicate entries) so restored config cannot lock out logins.
+	var hasMFAEnabled, hasMFASecret bool
+	for _, c := range payload.Config {
+		if c.Key == "mfa_enabled" && c.Value == "true" {
+			hasMFAEnabled = true
+		}
+		if c.Key == "mfa_secret" {
+			hasMFASecret = (c.Value != "")
+		}
+	}
+	if hasMFAEnabled && !hasMFASecret {
+		log.Printf("[restore] mfa_enabled without mfa_secret; disabling MFA")
+		for i := range payload.Config {
+			if payload.Config[i].Key == "mfa_enabled" && payload.Config[i].Value == "true" {
+				payload.Config[i].Value = "false"
+			}
+		}
+	}
+
+	// Stage key files on disk BEFORE committing the DB transaction so disk/perm
+	// failures abort cleanly without leaving DB and filesystem out of sync.
+	type stagedKey struct {
+		tmp string
+		dst string
+	}
+	var staged []stagedKey
+	defer func() {
+		for _, st := range staged {
+			if st.tmp != "" {
+				_ = os.Remove(st.tmp)
+			}
+		}
+	}()
+	if len(payload.KeyFiles) > 0 {
+		if err := os.MkdirAll(s.cfg.KeysDir, 0700); err != nil {
+			return 0, 0, fmt.Errorf("create keys dir: %w", err)
+		}
+		for _, kf := range payload.KeyFiles {
+			if kf.Name == "" {
+				continue
+			}
+			tf, err := os.CreateTemp(s.cfg.KeysDir, ".restore-*.tmp")
+			if err != nil {
+				return 0, 0, fmt.Errorf("stage key file %s: %w", kf.Name, err)
+			}
+			tmpPath := tf.Name()
+			staged = append(staged, stagedKey{tmp: tmpPath, dst: filepath.Join(s.cfg.KeysDir, kf.Name)})
+			if err := tf.Chmod(0600); err != nil {
+				tf.Close()
+				return 0, 0, fmt.Errorf("chmod staged key file %s: %w", kf.Name, err)
+			}
+			if _, err := tf.Write(kf.Content); err != nil {
+				tf.Close()
+				return 0, 0, fmt.Errorf("write staged key file %s: %w", kf.Name, err)
+			}
+			if err := tf.Sync(); err != nil {
+				tf.Close()
+				return 0, 0, fmt.Errorf("sync staged key file %s: %w", kf.Name, err)
+			}
+			if err := tf.Close(); err != nil {
+				return 0, 0, fmt.Errorf("close staged key file %s: %w", kf.Name, err)
+			}
+		}
+	}
+
+	// Use an isolated store clone carrying targetKey inside the transaction so
+	// the live store's secret key is never mutated if the transaction rolls back.
+	txStore := store.CloneWithSecretKey(targetKey)
+
 	// clear existing data before restore
-	tx, err := store.BeginTx()
+	tx, err := txStore.BeginTx()
 	if err != nil {
 		return 0, 0, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback() // safe no-op after successful Commit
 
-	if err := store.ClearAllTx(tx); err != nil {
+	if err := txStore.ClearAllTx(tx); err != nil {
 		return 0, 0, fmt.Errorf("clear: %w", err)
 	}
 
 	for _, t := range payload.Tenants {
-		if err := store.CreateTenantImportWithIDTx(tx, t.ID, t.Name, t.UserOCID, t.TenancyOCID, t.Region, t.Fingerprint, t.KeyFile); err != nil {
+		if err := txStore.CreateTenantImportWithIDTx(tx, t.ID, t.Name, t.UserOCID, t.TenancyOCID, t.Region, t.Fingerprint, t.KeyFile, t.Status, t.AccountStatus, t.HomeRegion, t.Subscribed); err != nil {
 			return 0, 0, fmt.Errorf("restore tenant: %w", err)
 		}
 	}
 	for _, i := range payload.Instances {
-		if err := store.UpsertInstanceImportTx(tx, i.ID, i.TenantID, i.Name, i.OCID, i.Shape, i.State, i.PublicIP, i.PrivateIP, i.Region, i.AvailabilityDomain, i.FaultDomain, i.ImageID, i.SubnetID, i.OCPU, i.MemoryGB, i.BootVolumeGB); err != nil {
+		if err := txStore.UpsertInstanceImportTx(tx, i.ID, i.TenantID, i.Name, i.OCID, i.Shape, i.State, i.PublicIP, i.PrivateIP, i.Region, i.AvailabilityDomain, i.FaultDomain, i.ImageID, i.SubnetID, i.DNSLastIP, i.OCPU, i.MemoryGB, i.BootVolumeGB); err != nil {
 			return 0, 0, fmt.Errorf("restore instance: %w", err)
 		}
 	}
 	for _, c := range payload.Config {
-		if err := store.SetConfigTx(tx, c.Key, c.Value); err != nil {
+		if err := txStore.SetConfigTx(tx, c.Key, c.Value); err != nil {
 			return 0, 0, fmt.Errorf("restore config: %w", err)
 		}
 	}
+	// Invalidate all sessions minted before restore.
+	if err := txStore.SetConfigTx(tx, "global_session_min_iat", strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
+		return 0, 0, fmt.Errorf("restore session cutoff: %w", err)
+	}
 	for _, u := range payload.Users {
-		if err := store.CreateUserImportTx(tx, u.Username, u.PasswordHash, u.Role, u.MFASecret, u.Email, u.MFAEnabled); err != nil {
+		if err := txStore.CreateUserImportTx(tx, u.Username, u.PasswordHash, u.Role, u.MFASecret, u.Email, u.MFAEnabled); err != nil {
 			return 0, 0, fmt.Errorf("restore user: %w", err)
 		}
 	}
 	for i := range payload.CfCfgs {
-		if err := store.CreateCfCfgImportTx(tx, &payload.CfCfgs[i]); err != nil {
+		if err := txStore.CreateCfCfgImportTx(tx, &payload.CfCfgs[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore cf config: %w", err)
 		}
 	}
 	for i := range payload.IpData {
-		if err := store.CreateIpDataImportTx(tx, &payload.IpData[i]); err != nil {
+		if err := txStore.CreateIpDataImportTx(tx, &payload.IpData[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore ip data: %w", err)
 		}
 	}
 	for i := range payload.SSHKeys {
-		if err := store.CreateSSHKeyImportTx(tx, &payload.SSHKeys[i]); err != nil {
+		k := payload.SSHKeys[i]
+		if k.PrivateKey != "" {
+			if payload.Version >= 2 {
+				enc, encErr := encryptSSHPrivateKey(targetKey, []byte(k.PrivateKey))
+				if encErr != nil {
+					return 0, 0, fmt.Errorf("encrypt restored ssh key: %w", encErr)
+				}
+				k.PrivateKey = enc
+			} else {
+				if len(backupKey) != 32 {
+					return 0, 0, fmt.Errorf("legacy backup ssh key %q missing valid backup encryption key", k.Name)
+				}
+				// Legacy v1 backups store ciphertext encrypted under backupKey.
+				// Re-encrypt only when targetKey differs from backupKey.
+				if !bytes.Equal(backupKey, targetKey) {
+					plainKey, decErr := decryptSSHPrivateKey(backupKey, k.PrivateKey)
+					if decErr != nil {
+						return 0, 0, fmt.Errorf("decrypt legacy ssh key %q: %w", k.Name, decErr)
+					}
+					enc, encErr := encryptSSHPrivateKey(targetKey, plainKey)
+					if encErr != nil {
+						return 0, 0, fmt.Errorf("re-encrypt restored ssh key: %w", encErr)
+					}
+					k.PrivateKey = enc
+				}
+			}
+		}
+		if err := txStore.CreateSSHKeyImportTx(tx, &k); err != nil {
 			return 0, 0, fmt.Errorf("restore ssh key: %w", err)
 		}
 	}
 	for i := range payload.InstancePlans {
-		if err := store.CreateInstancePlanImportTx(tx, &payload.InstancePlans[i]); err != nil {
+		if err := txStore.CreateInstancePlanImportTx(tx, &payload.InstancePlans[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore instance plan: %w", err)
 		}
 	}
 	for i := range payload.StockAlerts {
-		if err := store.CreateStockAlertImportTx(tx, &payload.StockAlerts[i]); err != nil {
+		if err := txStore.CreateStockAlertImportTx(tx, &payload.StockAlerts[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore stock alert: %w", err)
 		}
 	}
 	for i := range payload.Tasks {
-		if err := store.CreateTaskImportTx(tx, &payload.Tasks[i]); err != nil {
+		if err := txStore.CreateTaskImportTx(tx, &payload.Tasks[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore task: %w", err)
 		}
 	}
 	for i := range payload.CreateTasks {
-		if err := store.CreateCreateTaskTx(tx, &payload.CreateTasks[i]); err != nil {
+		if err := txStore.CreateCreateTaskTx(tx, &payload.CreateTasks[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore recurring task: %w", err)
 		}
 	}
 	for i := range payload.DNGBindings {
-		if err := store.CreateInstanceDNSBindingImportTx(tx, &payload.DNGBindings[i]); err != nil {
+		if err := txStore.CreateInstanceDNSBindingImportTx(tx, &payload.DNGBindings[i]); err != nil {
 			return 0, 0, fmt.Errorf("restore dns binding: %w", err)
 		}
 	}
@@ -334,23 +541,12 @@ func (s *Server) restoreDataCtx(ctx context.Context, password, data string) (int
 	if err := tx.Commit(); err != nil {
 		return 0, 0, fmt.Errorf("commit: %w", err)
 	}
-	// The restore may have replaced ssh_key_encryption_key. Drop the cached key
-	// and re-install it from the restored config, otherwise restored private
-	// keys (encrypted with the backup's key) cannot be decrypted until restart.
+	// Commit succeeded — switch live store secret key FIRST, then reset and
+	// reload the SSH encryption key cache so concurrent readers stay consistent.
+	s.store.SetSecretKey(targetKey)
 	s.resetSSHEncryptionKey()
-	if key, err := s.getSSHEncryptionKey(); err != nil {
+	if _, err := s.getSSHEncryptionKey(); err != nil {
 		log.Printf("[restore] reload ssh encryption key: %v", err)
-	} else {
-		store.SetSecretKey(key)
-	}
-	// A backup can contain mfa_enabled=true without a secret (e.g. an
-	// interrupted setup). Enforcing that would 401 every login, so normalize
-	// it before refreshing the cache.
-	if enabled, _ := store.GetConfig("mfa_enabled"); enabled == "true" {
-		if secret, _ := store.GetConfig("mfa_secret"); secret == "" {
-			log.Printf("[restore] mfa_enabled without mfa_secret; disabling MFA")
-			_ = store.SetConfig("mfa_enabled", "false")
-		}
 	}
 	// Cached enriched tenant responses refer to the pre-restore rows.
 	s.clearTenantInfoCache()
@@ -360,21 +556,12 @@ func (s *Server) restoreDataCtx(ctx context.Context, password, data string) (int
 	// in-memory cache so login enforcement matches the restored DB instead
 	// of the pre-restore state until restart.
 	s.refreshMFACache()
-	if err := os.MkdirAll(s.cfg.KeysDir, 0700); err != nil {
-		return 0, 0, fmt.Errorf("create keys dir: %w", err)
-	}
-	for _, kf := range payload.KeyFiles {
-		if kf.Name == "" {
-			continue
+	for i := range staged {
+		if err := os.Rename(staged[i].tmp, staged[i].dst); err != nil {
+			return 0, 0, fmt.Errorf("restore key file %s: %w", filepath.Base(staged[i].dst), err)
 		}
-		// Prevent path traversal: backup files must restore as plain names
-		// inside the keys dir.
-		if filepath.Base(kf.Name) != kf.Name {
-			return 0, 0, fmt.Errorf("restore key file %q: invalid name", kf.Name)
-		}
-		if err := os.WriteFile(filepath.Join(s.cfg.KeysDir, kf.Name), kf.Content, 0600); err != nil {
-			return 0, 0, fmt.Errorf("restore key file %s: %w", kf.Name, err)
-		}
+		staged[i].tmp = ""
+		oci.PurgePEMCache(staged[i].dst)
 	}
 
 	return len(payload.Tenants), len(payload.Instances), nil

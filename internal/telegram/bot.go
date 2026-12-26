@@ -4,13 +4,19 @@ package telegram
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
-const apiURL = "https://api.telegram.org/bot"
+const (
+	apiURL           = "https://api.telegram.org/bot"
+	maxResponseBytes = 1 << 20
+)
 
 type Bot struct {
 	token   string
@@ -33,7 +39,8 @@ type Message struct {
 }
 
 type Chat struct {
-	ID int64 `json:"id"`
+	ID   int64  `json:"id"`
+	Type string `json:"type,omitempty"`
 }
 
 type CallbackQuery struct {
@@ -163,24 +170,35 @@ type InstanceInfo struct {
 
 // ── Internal ─────────────────────────────────────────────────────────
 
+func (b *Bot) redactErr(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return strings.ReplaceAll(ue.Err.Error(), b.token, "[redacted]")
+	}
+	if b.token != "" {
+		return strings.ReplaceAll(err.Error(), b.token, "[redacted]")
+	}
+	return err.Error()
+}
+
 func (b *Bot) call(method string, body map[string]interface{}, result interface{}) error {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	url := fmt.Sprintf("%s%s/%s", b.baseURL, b.token, method)
-	resp, err := b.client.Post(url, "application/json", bytes.NewReader(data))
+	endpoint := fmt.Sprintf("%s%s/%s", b.baseURL, b.token, method)
+	resp, err := b.client.Post(endpoint, "application/json", bytes.NewReader(data))
 	if err != nil {
-		return fmt.Errorf("post: %w", err)
+		return fmt.Errorf("post: %s", b.redactErr(err))
 	}
 	defer resp.Body.Close()
 
 	if result != nil {
-		return json.NewDecoder(resp.Body).Decode(result)
+		return json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(result)
 	}
 
 	// Parse response to check for errors
-	raw, _ := io.ReadAll(resp.Body)
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	var check struct {
 		OK bool `json:"ok"`
 	}
@@ -200,11 +218,11 @@ func (b *Bot) call(method string, body map[string]interface{}, result interface{
 	return nil
 }
 
-func (b *Bot) doGet(url string, result interface{}) error {
-	resp, err := b.client.Get(url)
+func (b *Bot) doGet(endpoint string, result interface{}) error {
+	resp, err := b.client.Get(endpoint)
 	if err != nil {
-		return err
+		return fmt.Errorf("get: %s", b.redactErr(err))
 	}
 	defer resp.Body.Close()
-	return json.NewDecoder(resp.Body).Decode(result)
+	return json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(result)
 }

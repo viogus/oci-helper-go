@@ -101,16 +101,115 @@ func loadPEM(keyFile string) ([]byte, error) {
 	return data, nil
 }
 
+// ValidOCID reports whether s has the syntax of an OCI OCID and contains only
+// characters safe for MQL and SCIM filter interpolation.
+func ValidOCID(s string) bool {
+	if !strings.HasPrefix(s, "ocid1.") || len(s) > 255 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// PurgePEMCache removes a cached API private key entry (e.g. after key deletion or replacement).
+func PurgePEMCache(keyFile string) {
+	pemCacheMu.Lock()
+	delete(pemCache, keyFile)
+	pemCacheMu.Unlock()
+}
+
 // sharedTransport is the HTTP transport used by all OCI SDK sub-clients.
 // A single shared transport enables connection reuse and TLS session
 // caching across requests, avoiding the cost of a fresh TLS handshake
-// on every OCI API call. Proxy overrides create their own transport.
-var sharedTransport = &http.Transport{
-	MaxIdleConns:          100,
-	MaxIdleConnsPerHost:   20,
-	IdleConnTimeout:       90 * time.Second,
-	TLSHandshakeTimeout:   10 * time.Second,
-	ExpectContinueTimeout: 1 * time.Second,
+// on every OCI API call. Proxy overrides are cached per proxy URL.
+var (
+	sharedDialer    = &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	sharedTransport = &http.Transport{
+		DialContext:           sharedDialer.DialContext,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	proxyTransportsMu sync.Mutex
+	proxyTransports   = make(map[string]*http.Transport)
+)
+
+func isDisallowedProxyIP(ip net.IP) bool {
+	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+func proxyDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isDisallowedProxyIP(ip) {
+			return nil, fmt.Errorf("proxy target address is not allowed")
+		}
+		return sharedDialer.DialContext(ctx, network, addr)
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy host: %w", err)
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("proxy host resolved to no addresses")
+	}
+	for _, a := range addrs {
+		if isDisallowedProxyIP(a.IP) {
+			return nil, fmt.Errorf("proxy target address is not allowed")
+		}
+	}
+	var lastErr error
+	for _, a := range addrs {
+		conn, dialErr := sharedDialer.DialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
+func getProxyTransport(proxyURL string) (*http.Transport, error) {
+	parsed, err := url.Parse(proxyURL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		// Never interpolate raw proxyURL because it may carry embedded user:pass credentials.
+		return nil, fmt.Errorf("invalid proxy URL")
+	}
+	proxyTransportsMu.Lock()
+	defer proxyTransportsMu.Unlock()
+	if tr, ok := proxyTransports[proxyURL]; ok {
+		return tr, nil
+	}
+	if len(proxyTransports) >= 64 {
+		// Close idle connections before dropping references to cap memory growth.
+		for _, old := range proxyTransports {
+			old.CloseIdleConnections()
+		}
+		clear(proxyTransports)
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyURL(parsed),
+		DialContext:           proxyDialContext,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	proxyTransports[proxyURL] = tr
+	return tr, nil
 }
 
 func NewClient(t *db.Tenant, proxyURL string) (*Client, error) {
@@ -173,22 +272,13 @@ func NewClient(t *db.Tenant, proxyURL string) (*Client, error) {
 	// through the proxy (still with connection pooling).
 	var httpClient *http.Client
 	if proxyURL != "" {
-		parsed, parseErr := url.Parse(proxyURL)
-		if parseErr != nil {
-			return nil, fmt.Errorf("parse proxy URL %q: %w", proxyURL, parseErr)
+		tr, trErr := getProxyTransport(proxyURL)
+		if trErr != nil {
+			return nil, trErr
 		}
-		httpClient = &http.Client{
-			Transport: &http.Transport{
-				Proxy:                 http.ProxyURL(parsed),
-				MaxIdleConns:          100,
-				MaxIdleConnsPerHost:   20,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ExpectContinueTimeout: 1 * time.Second,
-			},
-		}
+		httpClient = &http.Client{Transport: tr, Timeout: 120 * time.Second}
 	} else {
-		httpClient = &http.Client{Transport: sharedTransport}
+		httpClient = &http.Client{Transport: sharedTransport, Timeout: 120 * time.Second}
 	}
 	compute.HTTPClient = httpClient
 	vcn.HTTPClient = httpClient
@@ -329,16 +419,14 @@ func (c *Client) TerminateInstance(ctx context.Context, instanceID string, prese
 // field pointer that adds compartmentIdInSubtree=true to all requests. This
 // enables recursive cross-compartment resource listing.
 //
-// The Client mutex guards interceptor setup so that concurrent callers do not
-// clobber each other's interceptor before their OCI API call begins. The
-// cleanup function returned by this method does NOT acquire the mutex; Clients
-// SHOULD NOT be shared across goroutines (the current design creates a fresh
-// Client per request via clientFor, so no sharing occurs in practice).
+// The Client mutex guards both interceptor setup and restoration so concurrent
+// callers never race while mutating the interceptor pointer. Callers fanning
+// out over one Client must install the interceptor once before launching
+// goroutines and call *NoIntercept helpers inside workers.
 //
 // Returns a cleanup function to restore the previous interceptor (or nil).
 func (c *Client) withSubtreeInterceptor(interceptor *common.RequestInterceptor) func() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	prev := *interceptor
 	*interceptor = func(r *http.Request) error {
 		q := r.URL.Query()
@@ -346,10 +434,12 @@ func (c *Client) withSubtreeInterceptor(interceptor *common.RequestInterceptor) 
 		r.URL.RawQuery = q.Encode()
 		return nil
 	}
-	if prev != nil {
-		return func() { *interceptor = prev }
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		*interceptor = prev
+		c.mu.Unlock()
 	}
-	return func() { *interceptor = nil }
 }
 
 func (c *Client) ListVCNs(ctx context.Context, compartmentID string) ([]core.Vcn, error) {
@@ -601,6 +691,10 @@ func (c *Client) ListImages(ctx context.Context, compartmentID, os string) ([]co
 
 func (c *Client) ListVnicAttachments(ctx context.Context, compartmentID, instanceID string) ([]core.VnicAttachment, error) {
 	defer c.withSubtreeInterceptor(&c.compute.Interceptor)()
+	return c.listVnicAttachmentsNoIntercept(ctx, compartmentID, instanceID)
+}
+
+func (c *Client) listVnicAttachmentsNoIntercept(ctx context.Context, compartmentID, instanceID string) ([]core.VnicAttachment, error) {
 	var all []core.VnicAttachment
 	var page *string
 	for {
@@ -872,7 +966,11 @@ func (c *Client) GetBootVolumeAttachment(ctx context.Context, compartmentID, ins
 
 func (c *Client) GetInstanceVNICs(ctx context.Context, compartmentID, instanceID string) ([]core.Vnic, error) {
 	defer c.withSubtreeInterceptor(&c.compute.Interceptor)()
-	attachments, err := c.ListVnicAttachments(ctx, compartmentID, instanceID)
+	return c.getInstanceVNICsNoIntercept(ctx, compartmentID, instanceID)
+}
+
+func (c *Client) getInstanceVNICsNoIntercept(ctx context.Context, compartmentID, instanceID string) ([]core.Vnic, error) {
+	attachments, err := c.listVnicAttachmentsNoIntercept(ctx, compartmentID, instanceID)
 	if err != nil {
 		return nil, err
 	}
@@ -1329,6 +1427,13 @@ func (c *Client) GetMetrics(ctx context.Context, compartmentID, instanceID strin
 			}()
 
 			mv := MetricValue{Unit: q.unit}
+			if !ValidOCID(instanceID) {
+				mv.Error = "invalid instance OCID"
+				mu.Lock()
+				results[q.key] = mv
+				mu.Unlock()
+				return
+			}
 			req := monitoring.SummarizeMetricsDataRequest{
 				CompartmentId:          common.String(compartmentID),
 				CompartmentIdInSubtree: common.Bool(compartmentID == c.tenant.TenancyOCID),
@@ -1438,6 +1543,9 @@ func (c *Client) GetVNICTtraffic(ctx context.Context, compartmentID, vnicID stri
 	}
 	log.Printf("[GetVNICTtraffic] vnic=%s compartment=%s range=%v interval=%s step=%v", vnicID, compartmentID, totalDuration, intervalStr, step)
 
+	if !ValidOCID(vnicID) {
+		return nil, fmt.Errorf("invalid VNIC OCID")
+	}
 	for _, name := range metricNames {
 		query := fmt.Sprintf("%s%s{resourceId=\"%s\"}.mean()", name, intervalStr, vnicID)
 		req := monitoring.SummarizeMetricsDataRequest{
@@ -1547,6 +1655,9 @@ type InstancesTrafficDetail struct {
 // sumVnicMetric sums one oci_vcn byte metric for a VNIC over the window.
 // Datapoints are rates in bytes/minute, so each is scaled by the step size.
 func (c *Client) sumVnicMetric(ctx context.Context, compartmentID, vnicID, metricName, intervalStr string, step time.Duration, startTime, endTime time.Time) (float64, error) {
+	if !ValidOCID(vnicID) {
+		return 0, fmt.Errorf("invalid VNIC OCID")
+	}
 	req := monitoring.SummarizeMetricsDataRequest{
 		CompartmentId:          common.String(compartmentID),
 		CompartmentIdInSubtree: common.Bool(true),
@@ -1582,7 +1693,10 @@ func (c *Client) FetchInstancesTrafficDetail(ctx context.Context, compartmentID,
 		return nil, err
 	}
 
-	// Phase 1: resolve each instance's VNICs. Each goroutine owns one slot.
+	// Phase 1: resolve each instance's VNICs. Install the subtree interceptor
+	// once before launching goroutines so concurrent workers never mutate
+	// c.compute.Interceptor concurrently.
+	restoreCompute := c.withSubtreeInterceptor(&c.compute.Interceptor)
 	type instanceVNICs struct{ vnics []VnicTrafficStat }
 	resolved := make([]instanceVNICs, len(instances))
 	unreadable := make([]bool, len(instances))
@@ -1594,7 +1708,7 @@ func (c *Client) FetchInstancesTrafficDetail(ctx context.Context, compartmentID,
 		go func(i int) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			vnics, err := c.GetInstanceVNICs(ctx, compartmentID, instances[i].OCID)
+			vnics, err := c.getInstanceVNICsNoIntercept(ctx, compartmentID, instances[i].OCID)
 			if err != nil {
 				unreadable[i] = true
 				return
@@ -1610,6 +1724,7 @@ func (c *Client) FetchInstancesTrafficDetail(ctx context.Context, compartmentID,
 		}(i)
 	}
 	wg.Wait()
+	restoreCompute()
 
 	// Phase 2: one monitoring query per metric per VNIC, indexed by task.
 	type metricTask struct {

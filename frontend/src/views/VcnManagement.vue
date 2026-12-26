@@ -64,6 +64,7 @@
 
 <script setup>
 import { ref, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
 import { get, del } from '../api/index.js'
 import { listTenants } from '../api/tenants.js'
 
@@ -87,24 +88,29 @@ async function loadVCNs() {
   loading.value = true
   try {
     const res = await get('/vcns', { tenant_id: tenantId.value, size: 100 })
-    vcns.value = res?.data || []
+    vcns.value = Array.isArray(res) ? res : (res?.data || [])
     // Load subnets for each VCN to get counts
     for (const v of vcns.value) {
       try {
         const subRes = await get('/subnets', { tenant_id: tenantId.value, vcn_id: v.id })
-        subnetCounts.value[v.id] = (subRes?.data || []).length
+        const list = Array.isArray(subRes) ? subRes : (subRes?.data || [])
+        subnetCounts.value[v.id] = list.length
       } catch { subnetCounts.value[v.id] = 0 }
     }
-  } catch {}
+  } catch (e) {
+    ElMessage.error(e.response?.data?.error || 'Failed to load VCNs')
+  }
   loading.value = false
 }
 
 async function loadSubnets(vcnId) {
   try {
     const res = await get('/subnets', { tenant_id: tenantId.value, vcn_id: vcnId })
-    subnetList.value = res?.data || []
+    subnetList.value = Array.isArray(res) ? res : (res?.data || [])
     subnetVisible.value = true
-  } catch {}
+  } catch (e) {
+    ElMessage.error(e.response?.data?.error || 'Failed to load subnets')
+  }
 }
 
 function subnetCount(vcnId) {
@@ -113,9 +119,12 @@ function subnetCount(vcnId) {
 
 async function deleteVCN(vcnId) {
   try {
-    await del(`/vcns/${vcnId}`, { tenant_id: tenantId.value })
+    await del(`/vcns/${encodeURIComponent(vcnId)}`, { params: { tenant_id: tenantId.value } })
+    ElMessage.success('VCN deleted')
     await loadVCNs()
-  } catch {}
+  } catch (e) {
+    ElMessage.error(e.response?.data?.error || 'Failed to delete VCN')
+  }
 }
 </script>
 

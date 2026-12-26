@@ -2,10 +2,12 @@ package handler
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -43,6 +45,9 @@ func (s *Server) handleInstances(w http.ResponseWriter, r *http.Request) {
 		}
 		jsonOK(w, map[string]interface{}{"data": list, "total": total, "page": page, "size": size})
 	case http.MethodPost:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		s.createInstance(w, r)
 	default:
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -106,7 +111,9 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.audit(req.TenantID, "instance:create-task", fmt.Sprintf("schedule %d instances every %ds", task.CreateNumbers, task.IntervalSeconds), r)
-		jsonOK(w, task)
+		resp := *task
+		resp.RootPassword = maskSecret(resp.RootPassword)
+		jsonOK(w, resp)
 		return
 	}
 
@@ -228,6 +235,9 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
 
 	// Accept both /api/instances/{id} and /api/instances/{id}/action
 	// Frontend sends POST /api/instances/{id} with {action: "..."} body.
@@ -247,9 +257,6 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Action == "terminate" {
-		if !s.requireAdmin(w, r) {
-			return
-		}
 		// Java parity: termination is protected by a single-use captcha sent
 		// over the configured notification channel. Check authz and captcha
 		// before creating an OCI client so unauthorized callers cannot probe
@@ -281,6 +288,7 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 		client.SetRegion(inst.Region)
 	}
 
+	compID := compositeInstanceID(req.TenantID, instanceID)
 	ctx := r.Context()
 	switch req.Action {
 	case "terminate":
@@ -288,8 +296,8 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 			s.apiErr(w, r, "terminate: ", err)
 			return
 		}
-		if err := s.store.UpdateInstanceState(instanceID, "TERMINATING"); err != nil {
-			log.Printf("[instances] UpdateInstanceState %s: %v", instanceID, err)
+		if err := s.store.UpdateInstanceState(compID, "TERMINATING"); err != nil {
+			log.Printf("[instances] UpdateInstanceState %s: %v", compID, err)
 		}
 	case "start":
 		_, err := client.InstanceAction(ctx, bareOCID(instanceID), core.InstanceActionActionStart)
@@ -297,8 +305,8 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 			s.apiErr(w, r, "start: ", err)
 			return
 		}
-		if err := s.store.UpdateInstanceState(instanceID, "STARTING"); err != nil {
-			log.Printf("[instances] UpdateInstanceState %s (start): %v", instanceID, err)
+		if err := s.store.UpdateInstanceState(compID, "STARTING"); err != nil {
+			log.Printf("[instances] UpdateInstanceState %s (start): %v", compID, err)
 		}
 	case "stop":
 		_, err := client.InstanceAction(ctx, bareOCID(instanceID), core.InstanceActionActionStop)
@@ -306,8 +314,8 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 			s.apiErr(w, r, "stop: ", err)
 			return
 		}
-		if err := s.store.UpdateInstanceState(instanceID, "STOPPING"); err != nil {
-			log.Printf("[instances] UpdateInstanceState %s (stop): %v", instanceID, err)
+		if err := s.store.UpdateInstanceState(compID, "STOPPING"); err != nil {
+			log.Printf("[instances] UpdateInstanceState %s (stop): %v", compID, err)
 		}
 	case "reboot":
 		_, err := client.InstanceAction(ctx, bareOCID(instanceID), core.InstanceActionActionReset)
@@ -315,8 +323,8 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 			s.apiErr(w, r, "reboot: ", err)
 			return
 		}
-		if err := s.store.UpdateInstanceState(instanceID, "STARTING"); err != nil {
-			log.Printf("[instances] UpdateInstanceState %s (reboot): %v", instanceID, err)
+		if err := s.store.UpdateInstanceState(compID, "STARTING"); err != nil {
+			log.Printf("[instances] UpdateInstanceState %s (reboot): %v", compID, err)
 		}
 	case "softstop":
 		_, err := client.InstanceAction(ctx, bareOCID(instanceID), core.InstanceActionActionSoftstop)
@@ -324,8 +332,8 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 			s.apiErr(w, r, "softstop: ", err)
 			return
 		}
-		if err := s.store.UpdateInstanceState(instanceID, "STOPPING"); err != nil {
-			log.Printf("[instances] UpdateInstanceState %s (softstop): %v", instanceID, err)
+		if err := s.store.UpdateInstanceState(compID, "STOPPING"); err != nil {
+			log.Printf("[instances] UpdateInstanceState %s (softstop): %v", compID, err)
 		}
 	case "softreset":
 		_, err := client.InstanceAction(ctx, bareOCID(instanceID), core.InstanceActionActionSoftreset)
@@ -333,14 +341,18 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 			s.apiErr(w, r, "softreset: ", err)
 			return
 		}
-		if err := s.store.UpdateInstanceState(instanceID, "STARTING"); err != nil {
-			log.Printf("[instances] UpdateInstanceState %s (softreset): %v", instanceID, err)
+		if err := s.store.UpdateInstanceState(compID, "STARTING"); err != nil {
+			log.Printf("[instances] UpdateInstanceState %s (softreset): %v", compID, err)
 		}
 	case "stopChangeIp":
 		memTasksMu.Lock()
 		for id, t := range memTasks {
-			if t.InstanceID == instanceID && t.TaskType == "change_ip" {
+			tComp := compositeInstanceID(t.TenantID, t.InstanceID)
+			if tComp == compID && t.TaskType == "change_ip" {
 				close(t.Cancel)
+				if t.cancelFn != nil {
+					t.cancelFn()
+				}
 				delete(memTasks, id)
 			}
 		}
@@ -364,6 +376,9 @@ func (s *Server) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBatchStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -403,6 +418,13 @@ func (s *Server) handleBatchStart(w http.ResponseWriter, r *http.Request) {
 // --- sync ---
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	tenantIDStr := strings.TrimPrefix(r.URL.Path, "/api/sync/")
 	tenantID, _ := strconv.ParseInt(tenantIDStr, 10, 64)
 
@@ -548,6 +570,22 @@ func (s *Server) syncVNICs(ctx context.Context, tenantID int64, regions []string
 					continue
 				}
 				vnic := vnics[0]
+				pickedPrimary := false
+				for _, v := range vnics {
+					if v.IsPrimary != nil && *v.IsPrimary {
+						vnic = v
+						pickedPrimary = true
+						break
+					}
+				}
+				if !pickedPrimary {
+					for _, v := range vnics {
+						if v.PublicIp != nil && *v.PublicIp != "" {
+							vnic = v
+							break
+						}
+					}
+				}
 				pubIP := ""
 				privIP := ""
 				subnetID := ""
@@ -560,12 +598,9 @@ func (s *Server) syncVNICs(ctx context.Context, tenantID int64, regions []string
 				if vnic.SubnetId != nil {
 					subnetID = *vnic.SubnetId
 				}
-				inst.PublicIP = pubIP
-				inst.PrivateIP = privIP
-				inst.SubnetID = subnetID
-				if err := store.UpsertInstance(&inst); err != nil {
+				if err := store.UpdateInstanceNetwork(inst.ID, pubIP, privIP, subnetID); err != nil {
 					mu.Lock()
-					log.Printf("[sync] upsert vnic %s: %v", inst.OCID, err)
+					log.Printf("[sync] update network %s: %v", inst.OCID, err)
 					mu.Unlock()
 				}
 			}
@@ -577,6 +612,9 @@ func (s *Server) syncVNICs(ctx context.Context, tenantID int64, regions []string
 func (s *Server) handleChangeShape(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -606,6 +644,9 @@ func (s *Server) handleChangeShape(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleChangeBootVolume(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -655,6 +696,9 @@ func (s *Server) handleAttachIPv6(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	var req struct {
 		TenantID   int64  `json:"tenant_id"`
 		InstanceID string `json:"instance_id"`
@@ -683,6 +727,9 @@ func (s *Server) handleDisableIPv6(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	var req struct {
 		TenantID   int64  `json:"tenant_id"`
 		InstanceID string `json:"instance_id"`
@@ -707,6 +754,9 @@ func (s *Server) handleDisableIPv6(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateInstanceName(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -734,6 +784,9 @@ func (s *Server) handleUpdateInstanceName(w http.ResponseWriter, r *http.Request
 func (s *Server) handleChangeIP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -787,6 +840,9 @@ func (s *Server) handleCheckAlive(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	var req struct {
 		TenantID    int64    `json:"tenant_id"`
 		InstanceID  string   `json:"instance_id"`
@@ -816,6 +872,10 @@ func (s *Server) handleCheckAlive(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, "no instance IDs provided")
 		return
 	}
+	if len(ids) > 100 {
+		jsonErr(w, "too many instance IDs (max 100)")
+		return
+	}
 
 	var results []checkResult
 	for _, id := range ids {
@@ -827,6 +887,10 @@ func (s *Server) handleCheckAlive(w http.ResponseWriter, r *http.Request) {
 		inst, err := s.store.GetInstanceByID(lookupID)
 		if err != nil || inst == nil {
 			results = append(results, checkResult{InstanceID: id, Alive: false, Error: "instance not found in DB"})
+			continue
+		}
+		if req.TenantID > 0 && inst.TenantID != req.TenantID {
+			results = append(results, checkResult{InstanceID: id, Alive: false, Error: "instance does not belong to tenant"})
 			continue
 		}
 		if inst.PublicIP == "" {
@@ -847,6 +911,9 @@ func (s *Server) handleCheckAlive(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCheckAliveBatch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -917,6 +984,9 @@ func (s *Server) handleCheckAliveBatch(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleShrinkDisk(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -1051,41 +1121,45 @@ func (s *Server) handleShrinkDisk(w http.ResponseWriter, r *http.Request) {
 		bvCtx, bvCancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer bvCancel()
 		deadline := time.Now().Add(5 * time.Minute)
+		rollback := func() {
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer rbCancel()
+			client.DeleteBootVolume(rbCtx, newVolumeID)
+			client.AttachBootVolume(rbCtx, oldVolumeID, ocid)
+			if initialState == "RUNNING" {
+				client.InstanceAction(rbCtx, ocid, core.InstanceActionActionStart)
+			}
+		}
+		ready := false
 		for time.Now().Before(deadline) {
 			bv, pollErr := client.GetBootVolume(bvCtx, newVolumeID)
 			if pollErr != nil {
-				client.DeleteBootVolume(context.Background(), newVolumeID)
-				client.AttachBootVolume(context.Background(), oldVolumeID, ocid)
-				if initialState == "RUNNING" {
-					client.InstanceAction(context.Background(), ocid, core.InstanceActionActionStart)
-				}
+				rollback()
 				s.apiErr(w, r, "poll new boot volume: ", pollErr)
 				return
 			}
 			state := string(bv.LifecycleState)
 			if state == "AVAILABLE" {
+				ready = true
 				break
 			}
 			if state == "FAULTY" || state == "TERMINATED" || state == "TERMINATING" {
-				client.DeleteBootVolume(context.Background(), newVolumeID)
-				client.AttachBootVolume(context.Background(), oldVolumeID, ocid)
-				if initialState == "RUNNING" {
-					client.InstanceAction(context.Background(), ocid, core.InstanceActionActionStart)
-				}
+				rollback()
 				jsonErr(w, fmt.Sprintf("new boot volume entered %s state", state))
 				return
 			}
 			select {
 			case <-bvCtx.Done():
-				client.DeleteBootVolume(context.Background(), newVolumeID)
-				client.AttachBootVolume(context.Background(), oldVolumeID, ocid)
-				if initialState == "RUNNING" {
-					client.InstanceAction(context.Background(), ocid, core.InstanceActionActionStart)
-				}
+				rollback()
 				jsonErr(w, "timeout waiting for new boot volume to become available")
 				return
 			case <-time.After(5 * time.Second):
 			}
+		}
+		if !ready {
+			rollback()
+			jsonErr(w, "timeout waiting for new boot volume to become available")
+			return
 		}
 	}
 
@@ -1117,7 +1191,7 @@ func (s *Server) handleShrinkDisk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 11: Update the instance boot volume size in the DB.
-	instID := fmt.Sprintf("%d:%s", req.TenantID, req.InstanceID)
+	instID := compositeInstanceID(req.TenantID, req.InstanceID)
 	if dbInst, err := s.store.GetInstanceByID(instID); err == nil && dbInst != nil {
 		dbInst.BootVolumeGB = targetSizeGB
 		if err := s.store.UpsertInstance(dbInst); err != nil {
@@ -1138,6 +1212,9 @@ func (s *Server) handleShrinkDisk(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleOneClick500M(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -1180,6 +1257,9 @@ func (s *Server) handleOneClickClose500M(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	var req struct {
 		TenantID    int64  `json:"tenant_id"`
 		InstanceID  string `json:"instance_id"`
@@ -1215,7 +1295,11 @@ func (s *Server) handleNetworkStatus(w http.ResponseWriter, r *http.Request) {
 		s.apiErr(w, r, "invalid body: ", err)
 		return
 	}
-	client, _, ok := s.getTenantClient(req.TenantID, w)
+	if len(req.InstanceIDs) > 100 {
+		jsonErr(w, "too many instance IDs (max 100)")
+		return
+	}
+	client, tenant, ok := s.getTenantClient(req.TenantID, w)
 	if !ok {
 		return
 	}
@@ -1226,10 +1310,17 @@ func (s *Server) handleNetworkStatus(w http.ResponseWriter, r *http.Request) {
 	byRegion := map[string][]string{}
 	for _, id := range req.InstanceIDs {
 		ocid := bareOCID(id)
-		ocidToID[ocid] = id
+		compID := compositeInstanceID(req.TenantID, id)
 		region := ""
-		if inst, err := s.store.GetInstanceByID(id); err == nil && inst != nil {
+		if inst, err := s.store.GetInstanceByID(compID); err == nil && inst != nil {
+			if req.TenantID > 0 && inst.TenantID != req.TenantID {
+				continue
+			}
 			region = inst.Region
+		}
+		ocidToID[ocid] = id
+		if region == "" && tenant != nil {
+			region = tenant.Region
 		}
 		byRegion[region] = append(byRegion[region], ocid)
 	}
@@ -1237,6 +1328,9 @@ func (s *Server) handleNetworkStatus(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	result := map[string]ociclient.NetworkStatus{}
 	for region, ocids := range byRegion {
+		if region == "" && tenant != nil {
+			region = tenant.Region
+		}
 		if region != "" {
 			client.SetRegion(region)
 		}
@@ -1250,6 +1344,9 @@ func (s *Server) handleNetworkStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAutoRescue(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -1276,8 +1373,18 @@ func (s *Server) handleAutoRescue(w http.ResponseWriter, r *http.Request) {
 	ocid := bareOCID(req.InstanceID)
 	keepBackup := req.KeepBackupVolume
 
+	if _, loaded := s.rescueRunning.LoadOrStore(compID, true); loaded {
+		jsonErr(w, "auto-rescue already running for this instance")
+		return
+	}
+
 	s.safeGo(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer s.rescueRunning.Delete(compID)
+		parentCtx := s.stopCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Minute)
 		defer cancel()
 		s.runAutoRescue(ctx, req.TenantID, compID, ocid, client, keepBackup)
 	})
@@ -1339,10 +1446,24 @@ func (s *Server) runAutoRescue(ctx context.Context, tenantID int64, instanceID, 
 		return
 	}
 	backupID := strOr(backup.Id, "")
+	if backupID == "" {
+		fail("备份引导卷", fmt.Errorf("backup returned empty ID"))
+		return
+	}
+	backupReady := false
 	for i := 0; i < 60; i++ {
 		b, err := client.GetBootVolumeBackup(ctx, backupID)
-		if err == nil && b.LifecycleState == core.BootVolumeBackupLifecycleStateAvailable {
-			break
+		if err == nil {
+			if b.LifecycleState == core.BootVolumeBackupLifecycleStateAvailable {
+				backupReady = true
+				break
+			}
+			if b.LifecycleState == core.BootVolumeBackupLifecycleStateFaulty ||
+				b.LifecycleState == core.BootVolumeBackupLifecycleStateTerminated ||
+				b.LifecycleState == core.BootVolumeBackupLifecycleStateTerminating {
+				fail("等待备份完成", fmt.Errorf("backup entered %s state", b.LifecycleState))
+				return
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -1350,6 +1471,10 @@ func (s *Server) runAutoRescue(ctx context.Context, tenantID int64, instanceID, 
 			return
 		case <-time.After(5 * time.Second):
 		}
+	}
+	if !backupReady {
+		fail("等待备份完成", fmt.Errorf("timeout waiting for boot volume backup to become AVAILABLE"))
+		return
 	}
 
 	// (3) Detach and (4) delete the old boot volume.
@@ -1373,13 +1498,26 @@ func (s *Server) runAutoRescue(ctx context.Context, tenantID int64, instanceID, 
 		fail("选择镜像", err)
 		return
 	}
+	if image == nil || image.Id == nil {
+		fail("选择镜像", fmt.Errorf("no valid rescue image found"))
+		return
+	}
+	rescuePwd, pwErr := randomRescuePassword(20)
+	if pwErr != nil {
+		fail("生成临时密码", pwErr)
+		return
+	}
 	tmpName := fmt.Sprintf("oci-helper-rescue-%d", time.Now().UnixNano()/1e6)
-	tmpInst, err := client.LaunchTaskInstance(ctx, ad, "VM.Standard.E2.1.Micro", *image.Id, *subnet.Id, tmpName, 1, 1, 47, "ocihelper2024")
+	tmpInst, err := client.LaunchTaskInstance(ctx, ad, "VM.Standard.E2.1.Micro", *image.Id, *subnet.Id, tmpName, 1, 1, 47, rescuePwd)
 	if err != nil {
 		fail("创建AMD实例", err)
 		return
 	}
 	tmpID := strOr(tmpInst.Id, "")
+	if tmpID == "" {
+		fail("创建AMD实例", fmt.Errorf("temp instance returned empty ID"))
+		return
+	}
 	if !client.WaitForState(ctx, tmpID, "RUNNING", 5*time.Minute) {
 		fail("等待AMD实例启动", fmt.Errorf("timeout"))
 		return
@@ -1397,10 +1535,24 @@ func (s *Server) runAutoRescue(ctx context.Context, tenantID int64, instanceID, 
 		return
 	}
 	cloneID := strOr(clone.Id, "")
+	if cloneID == "" {
+		fail("克隆引导卷", fmt.Errorf("clone returned empty ID"))
+		return
+	}
+	cloneReady := false
 	for i := 0; i < 60; i++ {
 		v, err := client.GetBootVolume(ctx, cloneID)
-		if err == nil && v.LifecycleState == core.BootVolumeLifecycleStateAvailable {
-			break
+		if err == nil {
+			if v.LifecycleState == core.BootVolumeLifecycleStateAvailable {
+				cloneReady = true
+				break
+			}
+			if v.LifecycleState == core.BootVolumeLifecycleStateFaulty ||
+				v.LifecycleState == core.BootVolumeLifecycleStateTerminated ||
+				v.LifecycleState == core.BootVolumeLifecycleStateTerminating {
+				fail("等待克隆完成", fmt.Errorf("clone entered %s state", v.LifecycleState))
+				return
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -1408,6 +1560,10 @@ func (s *Server) runAutoRescue(ctx context.Context, tenantID int64, instanceID, 
 			return
 		case <-time.After(5 * time.Second):
 		}
+	}
+	if !cloneReady {
+		fail("等待克隆完成", fmt.Errorf("timeout waiting for cloned boot volume to become AVAILABLE"))
+		return
 	}
 
 	// (7) Attach the clone to the rescued instance.
@@ -1436,8 +1592,21 @@ func (s *Server) runAutoRescue(ctx context.Context, tenantID int64, instanceID, 
 	if vnics, err := client.GetInstanceVNICs(ctx, compartmentID, ocid); err == nil && len(vnics) > 0 && vnics[0].PublicIp != nil {
 		publicIP = *vnics[0].PublicIp
 	}
-	s.notify(tenantID, fmt.Sprintf("【自动救援/缩小硬盘任务】\n用户：%s\n区域：%s\n实例：%s\n公网IP：%s\nSSH端口：22\nSSH账号：root\nSSH密码：ocihelper2024",
+	s.notify(tenantID, fmt.Sprintf("【自动救援/缩小硬盘任务】\n用户：%s\n区域：%s\n实例：%s\n公网IP：%s\nSSH端口：22\n提示：临时救援镜像已完成挂载（未写入硬编码密码或标签），请通过 VNC 控制台登录或重置凭据。",
 		tenant.Name, tenant.Region, instanceID, publicIP))
+}
+
+func randomRescuePassword(length int) (string, error) {
+	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*"
+	b := make([]byte, length)
+	for i := range b {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
+		if err != nil {
+			return "", err
+		}
+		b[i] = charset[n.Int64()]
+	}
+	return string(b), nil
 }
 
 // ── G6: Direct Instance Config Update ───────────────────────────────────
@@ -1445,6 +1614,9 @@ func (s *Server) runAutoRescue(ctx context.Context, tenantID int64, instanceID, 
 func (s *Server) handleInstanceConfigUpdate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -1484,6 +1656,9 @@ func (s *Server) handleUpdateShape(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	var req struct {
 		TenantID   int64  `json:"tenant_id"`
 		InstanceID string `json:"instance_id"`
@@ -1512,6 +1687,9 @@ func (s *Server) handleUpdateShape(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStartVNC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	var req struct {

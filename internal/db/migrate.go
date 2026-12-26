@@ -255,6 +255,17 @@ var migrations = []struct {
 			`CREATE INDEX IF NOT EXISTS idx_inst_dns_bindings_zone_id ON instance_dns_bindings(zone_id)`,
 		},
 	},
+	{
+		Version: 11,
+		Name:    "revoked_sessions",
+		SQL: []string{
+			`CREATE TABLE IF NOT EXISTS revoked_sessions (
+				sid TEXT PRIMARY KEY,
+				revoked_at INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_revoked_sessions_revoked_at ON revoked_sessions(revoked_at)`,
+		},
+	},
 }
 
 func (s *Store) runMigrations() error {
@@ -309,5 +320,5 @@ func (s *Store) runMigrations() error {
 
 // Helper: begin transaction
 func (s *Store) BeginTx() (*sql.Tx, error) {
-	return s.db.Begin()
+	return s.db.BeginTx(s.qctx(), nil)
 }

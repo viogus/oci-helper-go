@@ -26,7 +26,6 @@ INSTALL_DIR="/usr/local/bin"
 ENV_FILE="/etc/oci-helper/env"
 SERVICE_FILE="/etc/systemd/system/oci-helper.service"
 APP_DIR="/app/oci-helper"
-KEYS_DIR="/app/oci-helper/keys"
 
 MODE=""                # docker, bare (auto-detected)
 PORT="8818"
@@ -37,6 +36,8 @@ KEYS_DIR_OVERRIDE="/app/oci-helper/keys"
 VERSION="latest"
 DO_UNINSTALL=false
 SKIP_SYSTEMD=false
+SKIP_CHECKSUM=false
+SSH_KEY_ENC_KEY=""
 
 # ── Usage ────────────────────────────────────────────────────────────────────
 usage() {
@@ -54,6 +55,7 @@ ${BOLD}Flags:${NC}
   --db-path PATH        SQLite database path (default: /app/oci-helper/oci-helper.db)
   --keys-dir PATH       OCI keys directory (default: /app/oci-helper/keys)
   --version X.Y.Z       Install specific version (default: latest)
+  --skip-checksum       Allow bare-metal install without SHA256 verification
   --uninstall           Remove oci-helper completely
   --help                Show this help message
 
@@ -72,22 +74,61 @@ ${BOLD}Examples:${NC}
 EOF
 }
 
+require_arg() {
+    if [[ $# -lt 2 || -z "$2" ]]; then
+        error "Flag $1 requires a non-empty value."
+        exit 1
+    fi
+}
+
 # ── Argument parsing ─────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --docker)       MODE="docker"; shift ;;
-        --bare)         MODE="bare"; shift ;;
-        --port)         PORT="$2"; shift 2 ;;
-        --username)     USERNAME="$2"; shift 2 ;;
-        --password)     PASSWORD="$2"; shift 2 ;;
-        --db-path)      DB_PATH="$2"; shift 2 ;;
-        --keys-dir)     KEYS_DIR_OVERRIDE="$2"; shift 2 ;;
-        --version)      VERSION="$2"; shift 2 ;;
-        --uninstall)    DO_UNINSTALL=true; shift ;;
-        --help)         usage; exit 0 ;;
-        *)              error "Unknown flag: $1"; usage; exit 1 ;;
+        --docker)        MODE="docker"; shift ;;
+        --bare)          MODE="bare"; shift ;;
+        --port)          require_arg "$@"; PORT="$2"; shift 2 ;;
+        --username)      require_arg "$@"; USERNAME="$2"; shift 2 ;;
+        --password)      require_arg "$@"; PASSWORD="$2"; shift 2 ;;
+        --db-path)       require_arg "$@"; DB_PATH="$2"; shift 2 ;;
+        --keys-dir)      require_arg "$@"; KEYS_DIR_OVERRIDE="$2"; shift 2 ;;
+        --version)       require_arg "$@"; VERSION="$2"; shift 2 ;;
+        --skip-checksum) SKIP_CHECKSUM=true; shift ;;
+        --uninstall)     DO_UNINSTALL=true; shift ;;
+        --help)          usage; exit 0 ;;
+        *)               error "Unknown flag: $1"; usage; exit 1 ;;
     esac
 done
+
+to_lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+validate_inputs() {
+    if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+        error "Invalid --port: must be an integer between 1 and 65535."
+        exit 1
+    fi
+    if [[ "$VERSION" != "latest" && ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+        error "Invalid --version: expected 'latest' or semver X.Y.Z."
+        exit 1
+    fi
+    if [[ ! "$USERNAME" =~ ^[A-Za-z0-9._@-]{1,64}$ ]]; then
+        error "Invalid --username: allowed characters are A-Za-z0-9._@- (1-64 chars)."
+        exit 1
+    fi
+    if [[ -n "$PASSWORD" && ! "$PASSWORD" =~ ^[A-Za-z0-9._@+%=:/,!?-]{1,128}$ ]]; then
+        error "Invalid --password: contains unsupported shell/env-file characters (avoid spaces, quotes, \$, \`, \\, newlines)."
+        exit 1
+    fi
+    if [[ ! "$DB_PATH" =~ ^/[A-Za-z0-9._/@+-]+$ || "$DB_PATH" =~ (^|/)\.\.(/|$) ]]; then
+        error "Invalid --db-path: must be an absolute path without '..', spaces, or control chars."
+        exit 1
+    fi
+    if [[ ! "$KEYS_DIR_OVERRIDE" =~ ^/[A-Za-z0-9._/@+-]+$ || "$KEYS_DIR_OVERRIDE" =~ (^|/)\.\.(/|$) ]]; then
+        error "Invalid --keys-dir: must be an absolute path without '..', spaces, or control chars."
+        exit 1
+    fi
+}
 
 # ── Require root ─────────────────────────────────────────────────────────────
 require_root() {
@@ -134,6 +175,19 @@ generate_password() {
     PASSWORD=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
 }
 
+# ── Load or generate external encryption key ─────────────────────────────────
+ensure_encryption_key() {
+    if [[ -f "$ENV_FILE" ]]; then
+        local existing
+        existing=$(awk -F= '/^OCI_SSH_KEY_ENCRYPTION_KEY=/{sub(/^OCI_SSH_KEY_ENCRYPTION_KEY=/,""); print; exit}' "$ENV_FILE" || true)
+        if [[ -n "$existing" ]]; then
+            SSH_KEY_ENC_KEY="$existing"
+            return
+        fi
+    fi
+    SSH_KEY_ENC_KEY=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+}
+
 # ── Check if already installed ───────────────────────────────────────────────
 check_existing() {
     local installed=false
@@ -152,7 +206,7 @@ check_existing() {
         warn "oci-helper appears to be already installed."
         printf "    Choose action: [R]einstall/upgrade  [C]ancel  "
         read -r answer
-        case "${answer,,}" in
+        case "$(to_lower "$answer")" in
             r|reinstall) info "Proceeding with reinstall/upgrade..." ;;
             *) info "Cancelled."; exit 0 ;;
         esac
@@ -184,9 +238,19 @@ stop_existing() {
 install_docker() {
     step "Installing via Docker..."
 
-    # Create directories
+    # Create directories with container UID ownership
     step "Creating directory structure..."
-    mkdir -p "$APP_DIR" "$KEYS_DIR"
+    local db_dir
+    db_dir="$(dirname "$DB_PATH")"
+    mkdir -p "$db_dir" "$KEYS_DIR_OVERRIDE"
+    chown -R 65534:65534 "$db_dir" "$KEYS_DIR_OVERRIDE"
+    chmod 700 "$KEYS_DIR_OVERRIDE"
+
+    # Build volume mounts so custom --db-path / --keys-dir work with --read-only
+    local volume_args="-v ${db_dir}:${db_dir}"
+    if [[ "$KEYS_DIR_OVERRIDE" != "$db_dir" && "$KEYS_DIR_OVERRIDE" != "$db_dir/"* ]]; then
+        volume_args="${volume_args} -v ${KEYS_DIR_OVERRIDE}:${KEYS_DIR_OVERRIDE}"
+    fi
 
     # Pull image
     local image_tag="${IMAGE}:${VERSION}"
@@ -196,14 +260,17 @@ install_docker() {
     # Create env file for reference (also used by systemd docker mode)
     step "Writing environment file: ${ENV_FILE}..."
     mkdir -p "$(dirname "$ENV_FILE")"
+    umask 077
     cat > "$ENV_FILE" <<EOF
 PORT=${PORT}
 OCI_USERNAME=${USERNAME}
 OCI_PASSWORD=${PASSWORD}
+OCI_SSH_KEY_ENCRYPTION_KEY=${SSH_KEY_ENC_KEY}
 OCI_DB_PATH=${DB_PATH}
 OCI_KEYS_DIR=${KEYS_DIR_OVERRIDE}
 EOF
     chmod 600 "$ENV_FILE"
+    umask 022
 
     # Write systemd unit that runs docker container
     step "Creating systemd service: ${SERVICE_FILE}..."
@@ -222,13 +289,15 @@ ExecStartPre=-/usr/bin/docker rm oci-helper
 ExecStart=/usr/bin/docker run \\
   --name oci-helper \\
   --rm \\
-  -p \${PORT}:\${PORT} \\
-  -v ${APP_DIR}:${APP_DIR} \\
-  -e PORT=\${PORT} \\
-  -e OCI_USERNAME=\${OCI_USERNAME} \\
-  -e OCI_PASSWORD=\${OCI_PASSWORD} \\
-  -e OCI_DB_PATH=\${OCI_DB_PATH} \\
-  -e OCI_KEYS_DIR=\${OCI_KEYS_DIR} \\
+  --read-only \\
+  --cap-drop=ALL \\
+  --security-opt=no-new-privileges:true \\
+  --pids-limit=128 \\
+  --memory=128m \\
+  --tmpfs /tmp:size=16m,noexec,nosuid \\
+  -p 127.0.0.1:\${PORT}:\${PORT} \\
+  ${volume_args} \\
+  --env-file ${ENV_FILE} \\
   ${image_tag}
 ExecStop=/usr/bin/docker stop oci-helper
 Restart=on-failure
@@ -251,23 +320,27 @@ install_bare() {
 
     # Construct download URL
     local binary_name="oci-helper-${GOOS}-${GOARCH}"
-    local download_url
+    local release_base_url download_url
     if [[ "$VERSION" == "latest" ]]; then
-        download_url="https://github.com/${REPO}/releases/latest/download/${binary_name}"
+        release_base_url="https://github.com/${REPO}/releases/latest/download"
     else
-        download_url="https://github.com/${REPO}/releases/download/v${VERSION}/${binary_name}"
+        release_base_url="https://github.com/${REPO}/releases/download/v${VERSION}"
     fi
+    download_url="${release_base_url}/${binary_name}"
 
     # Download binary
     step "Downloading binary: ${download_url}..."
     local tmp_bin
     tmp_bin=$(mktemp)
-    curl -fsSL --retry 3 --retry-delay 2 -o "$tmp_bin" "$download_url"
-    if [[ ! -s "$tmp_bin" ]]; then
-        # Try alternate URL format (some repos use different patterns)
-        download_url="https://github.com/${REPO}/releases/download/${VERSION}/${binary_name}"
-        step "Retrying with URL: ${download_url}..."
-        curl -fsSL --retry 3 --retry-delay 2 -o "$tmp_bin" "$download_url"
+    if ! curl -fsSL --retry 3 --retry-delay 2 -o "$tmp_bin" "$download_url" || [[ ! -s "$tmp_bin" ]]; then
+        if [[ "$VERSION" != "latest" ]]; then
+            # Try alternate release tag format without leading 'v'
+            : > "$tmp_bin"
+            release_base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+            download_url="${release_base_url}/${binary_name}"
+            step "Retrying with URL: ${download_url}..."
+            curl -fsSL --retry 3 --retry-delay 2 -o "$tmp_bin" "$download_url" || true
+        fi
     fi
 
     if [[ ! -s "$tmp_bin" ]]; then
@@ -277,26 +350,75 @@ install_bare() {
         exit 1
     fi
 
-    # Install binary
+    # Verify SHA256 checksum (fail closed unless --skip-checksum is passed).
+    if $SKIP_CHECKSUM; then
+        warn "Skipping SHA256 checksum verification (--skip-checksum)."
+    else
+        local sums_url tmp_sums expected_sum actual_sum
+        sums_url="${release_base_url}/SHA256SUMS"
+        tmp_sums=$(mktemp)
+        if ! curl -fsSL --retry 2 -o "$tmp_sums" "$sums_url" 2>/dev/null || [[ ! -s "$tmp_sums" ]]; then
+            if [[ "$VERSION" != "latest" && "$release_base_url" == *"/v${VERSION}" ]]; then
+                sums_url="https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS"
+                curl -fsSL --retry 2 -o "$tmp_sums" "$sums_url" 2>/dev/null || true
+            fi
+        fi
+        if [[ ! -s "$tmp_sums" ]]; then
+            error "SHA256SUMS not available; refusing to install unverified binary (pass --skip-checksum to override)."
+            rm -f "$tmp_bin" "$tmp_sums"
+            exit 1
+        fi
+        expected_sum=$(awk -v f="${binary_name}" '$2 == f || $2 == "*"f {print $1; exit}' "$tmp_sums")
+        if [[ ! "$expected_sum" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            error "Valid checksum entry for ${binary_name} not found in SHA256SUMS."
+            rm -f "$tmp_bin" "$tmp_sums"
+            exit 1
+        fi
+        if command -v sha256sum &>/dev/null; then
+            actual_sum=$(sha256sum "$tmp_bin" | awk '{print $1}')
+        elif command -v shasum &>/dev/null; then
+            actual_sum=$(shasum -a 256 "$tmp_bin" | awk '{print $1}')
+        else
+            error "Neither sha256sum nor shasum is installed; cannot verify binary checksum."
+            rm -f "$tmp_bin" "$tmp_sums"
+            exit 1
+        fi
+        if [[ "$(to_lower "$actual_sum")" != "$(to_lower "$expected_sum")" ]]; then
+            error "SHA256 checksum mismatch for ${binary_name}!"
+            rm -f "$tmp_bin" "$tmp_sums"
+            exit 1
+        fi
+        rm -f "$tmp_sums"
+        info "SHA256 checksum verified."
+    fi
+
+    # Install binary (0755 so systemd User=nobody can execute it; mktemp creates 0600)
     step "Installing binary to ${INSTALL_DIR}/${BINARY_NAME}..."
-    chmod +x "$tmp_bin"
+    chmod 0755 "$tmp_bin"
     mv "$tmp_bin" "${INSTALL_DIR}/${BINARY_NAME}"
 
     # Create directories
     step "Creating directory structure..."
     mkdir -p "$(dirname "$DB_PATH")" "$KEYS_DIR_OVERRIDE"
+    chmod 700 "$KEYS_DIR_OVERRIDE"
+    if id nobody &>/dev/null; then
+        chown -R "nobody:$(id -gn nobody)" "$(dirname "$DB_PATH")" "$KEYS_DIR_OVERRIDE"
+    fi
 
     # Create env file
     step "Writing environment file: ${ENV_FILE}..."
     mkdir -p "$(dirname "$ENV_FILE")"
+    umask 077
     cat > "$ENV_FILE" <<EOF
 PORT=${PORT}
 OCI_USERNAME=${USERNAME}
 OCI_PASSWORD=${PASSWORD}
+OCI_SSH_KEY_ENCRYPTION_KEY=${SSH_KEY_ENC_KEY}
 OCI_DB_PATH=${DB_PATH}
 OCI_KEYS_DIR=${KEYS_DIR_OVERRIDE}
 EOF
     chmod 600 "$ENV_FILE"
+    umask 022
 
     # Write systemd unit for bare-metal binary (Linux only)
     if ! $SKIP_SYSTEMD; then
@@ -311,6 +433,20 @@ Type=simple
 User=nobody
 EnvironmentFile=${ENV_FILE}
 ExecStart=${INSTALL_DIR}/${BINARY_NAME}
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=128M
+ReadWritePaths=$(dirname "$DB_PATH") ${KEYS_DIR_OVERRIDE}
 Restart=on-failure
 RestartSec=5
 
@@ -331,7 +467,7 @@ uninstall() {
     warn "This will remove oci-helper completely."
     printf "    Are you sure? [y/N] "
     read -r answer
-    if [[ "${answer,,}" != "y" ]] && [[ "$answer" != "yes" ]]; then
+    if [[ "$(to_lower "$answer")" != "y" ]] && [[ "$(to_lower "$answer")" != "yes" ]]; then
         info "Uninstall cancelled."
         exit 0
     fi
@@ -370,9 +506,10 @@ print_summary() {
     echo ""
     info "${BOLD}oci-helper-go installed successfully!${NC}"
     echo ""
-    echo "  ${BOLD}Access URL:${NC}  http://localhost:${PORT}"
+    echo "  ${BOLD}Access URL:${NC}  http://127.0.0.1:${PORT}"
     echo "  ${BOLD}Username:${NC}    ${USERNAME}"
-    echo "  ${BOLD}Password:${NC}    ${PASSWORD}"
+    echo "  ${BOLD}Password:${NC}    stored in ${ENV_FILE} (mode 0600)"
+    echo "  ${BOLD}Read cmd:${NC}    sudo grep '^OCI_PASSWORD=' ${ENV_FILE}"
     echo ""
     echo "  ${BOLD}Service:${NC}     systemctl status oci-helper"
     echo "  ${BOLD}Logs:${NC}       journalctl -u oci-helper -f"
@@ -396,7 +533,9 @@ main() {
     fi
 
     detect_platform
+    validate_inputs
     generate_password
+    ensure_encryption_key
 
     # Determine installation mode
     if [[ -z "$MODE" ]]; then
@@ -440,11 +579,11 @@ main() {
                 echo "  ${BOLD}Config:${NC}  ${ENV_FILE}"
                 echo ""
                 echo "  ${BOLD}Run it:${NC}"
-                echo "    source ${ENV_FILE} && ${INSTALL_DIR}/${BINARY_NAME}"
+                echo "    set -a && source ${ENV_FILE} && set +a && ${INSTALL_DIR}/${BINARY_NAME}"
                 echo ""
-                echo "  ${BOLD}Access URL:${NC}  http://localhost:${PORT}"
+                echo "  ${BOLD}Access URL:${NC}  http://127.0.0.1:${PORT}"
                 echo "  ${BOLD}Username:${NC}    ${USERNAME}"
-                echo "  ${BOLD}Password:${NC}    ${PASSWORD}"
+                echo "  ${BOLD}Password:${NC}    stored in ${ENV_FILE} (mode 0600)"
                 echo ""
                 echo "  To create a launchd service, see:"
                 echo "  https://github.com/viogus/oci-helper-go"

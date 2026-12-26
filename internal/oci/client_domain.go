@@ -50,6 +50,9 @@ func (c *Client) GetDomainURL(ctx context.Context) (string, error) {
 // This is the fallback for users in new-style tenancies where the classic IAM
 // CreateOrResetUIPassword returns 404 (user only exists in Identity Domains).
 func (c *Client) ResetPasswordViaDomain(ctx context.Context, classicUserID, domainURL string) (string, error) {
+	if !ValidOCID(classicUserID) {
+		return "", fmt.Errorf("invalid user OCID")
+	}
 	// Create a domain-specific client using the same credentials but the domain endpoint.
 	domainsClient, err := identitydomains.NewIdentityDomainsClientWithConfigurationProvider(
 		c.rawCfg, domainURL,

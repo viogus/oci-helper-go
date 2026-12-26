@@ -56,8 +56,8 @@ func main() {
 	var logWriter io.Writer = os.Stderr
 	if cfg.LogFile != "" {
 		logDir := filepath.Dir(cfg.LogFile)
-		if err := os.MkdirAll(logDir, 0755); err == nil {
-			f, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err := os.MkdirAll(logDir, 0700); err == nil {
+			f, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 			if err == nil {
 				logWriter = io.MultiWriter(os.Stderr, f)
 				defer f.Close()

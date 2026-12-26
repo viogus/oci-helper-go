@@ -67,6 +67,7 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, nextTick, onBeforeUnmount } from 'vue'
+import { ElMessage } from 'element-plus'
 import { listTenants } from '../api/tenants.js'
 import { listInstances } from '../api/instances.js'
 import { listSSHKeys, startVNC, stopVNC } from '../api/console.js'
@@ -186,8 +187,16 @@ async function stopSession() {
 }
 
 function openConsole() {
-  if (session.vncUrl) {
-    window.open(session.vncUrl, '_blank')
+  if (!session.vncUrl) return
+  try {
+    const parsed = new URL(session.vncUrl)
+    if (!['https:', 'http:', 'vnc:'].includes(parsed.protocol)) {
+      ElMessage.error('Unsupported console URL scheme')
+      return
+    }
+    window.open(parsed.href, '_blank', 'noopener,noreferrer')
+  } catch {
+    ElMessage.error('Invalid console URL')
   }
 }
 

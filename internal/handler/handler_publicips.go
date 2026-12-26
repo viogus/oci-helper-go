@@ -24,6 +24,9 @@ func (s *Server) handlePublicIPs(w http.ResponseWriter, r *http.Request) {
 		}
 		jsonOK(w, ips)
 	case http.MethodPost:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		var req struct {
 			TenantID      int64  `json:"tenantId"`
 			DisplayName   string `json:"displayName"`

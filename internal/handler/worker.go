@@ -288,13 +288,19 @@ func (w *Worker) runBatchStart(task *db.Task) {
 		default:
 		}
 		// Re-check DB status — user may have paused/cancelled the task.
+		// Preserve the user's status ("paused"/"cancelled") instead of reverting to "pending".
 		if !w.taskIsActive(task.ID) {
 			w.saveCheckpoint(task, &payload, i)
-			w.store.UpdateTaskStatus(task.ID, "pending", 0, "paused by user")
-			log.Printf("[worker] batch_start %d paused at index %d/%d", task.ID, i, total)
+			log.Printf("[worker] batch_start %d stopped at index %d/%d", task.ID, i, total)
 			return
 		}
 
+		compID := compositeInstanceID(payload.TenantID, payload.InstanceIDs[i])
+		if instDB, err := w.store.GetInstanceByID(compID); err == nil && instDB != nil && instDB.Region != "" {
+			client.SetRegion(instDB.Region)
+		} else if tenant.Region != "" {
+			client.SetRegion(tenant.Region)
+		}
 		instID := bareOCID(payload.InstanceIDs[i])
 		progress := (i * 100) / total
 		w.store.UpdateTaskStatus(task.ID, "running", progress, instID)
@@ -359,6 +365,9 @@ func (w *Worker) runBatchCreate(task *db.Task) {
 		w.maybeUpdateParent(payload.ParentTaskID)
 		return
 	}
+	if payload.Region != "" {
+		client.SetRegion(payload.Region)
+	}
 
 	total := payload.InstancesPerTenant
 
@@ -374,10 +383,10 @@ func (w *Worker) runBatchCreate(task *db.Task) {
 		default:
 		}
 		// Re-check DB status — user may have paused/cancelled the task.
+		// Preserve the user's status ("paused"/"cancelled") instead of reverting to "pending".
 		if !w.taskIsActive(task.ID) {
 			w.saveCheckpoint(task, &payload, i)
-			w.store.UpdateTaskStatus(task.ID, "pending", 0, "paused by user")
-			log.Printf("[worker] batch_create %d paused at index %d/%d", task.ID, i, total)
+			log.Printf("[worker] batch_create %d stopped at index %d/%d", task.ID, i, total)
 			return
 		}
 

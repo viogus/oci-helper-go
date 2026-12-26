@@ -110,7 +110,11 @@ func (s *Server) enableDefense(ctx context.Context, tenantID int64, vcnID string
 		// rules and would overwrite the true originals.
 		origKey := defenseOriginalRulesPrefix + vcnID + "_" + *sl.Id
 		if origStr, _ := s.store.GetConfig(origKey); origStr == "" {
-			origJSON, _ := json.Marshal(sl.IngressSecurityRules)
+			orig := sl.IngressSecurityRules
+			if orig == nil {
+				orig = []core.IngressSecurityRule{}
+			}
+			origJSON, _ := json.Marshal(orig)
 			s.setConfig(origKey, string(origJSON))
 		}
 	}
@@ -129,8 +133,9 @@ func (s *Server) handleDefenseDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		TenantID int64  `json:"tenant_id"`
-		VcnID    string `json:"vcn_id"`
+		TenantID         int64  `json:"tenant_id"`
+		VcnID            string `json:"vcn_id"`
+		AllowAllFallback bool   `json:"allow_all_fallback"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.apiErr(w, r, "invalid body: ", err)
@@ -141,7 +146,7 @@ func (s *Server) handleDefenseDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.disableDefense(r.Context(), req.TenantID, req.VcnID); err != nil {
+	if err := s.disableDefense(r.Context(), req.TenantID, req.VcnID, req.AllowAllFallback); err != nil {
 		s.apiErr(w, r, "internal error", err)
 		return
 	}
@@ -149,9 +154,10 @@ func (s *Server) handleDefenseDisable(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string]string{"status": "ok"})
 }
 
-// disableDefense restores the original ingress rules saved by enableDefense
-// (falling back to an allow-all rule for legacy configs).
-func (s *Server) disableDefense(ctx context.Context, tenantID int64, vcnID string) error {
+// disableDefense restores the original ingress rules saved by enableDefense.
+// If saved rules are missing or corrupted, it fails closed unless
+// allowAllFallback is explicitly requested.
+func (s *Server) disableDefense(ctx context.Context, tenantID int64, vcnID string, allowAllFallback bool) error {
 	tenant, err := s.store.GetTenant(tenantID)
 	if err != nil || tenant == nil {
 		return fmt.Errorf("tenant not found")
@@ -175,6 +181,13 @@ func (s *Server) disableDefense(ctx context.Context, tenantID int64, vcnID strin
 		return fmt.Errorf("no security list found")
 	}
 
+	// Pre-load and validate restored rules for ALL security lists before
+	// mutating any of them so a missing/corrupt entry never leaves a partial restore.
+	type plannedUpdate struct {
+		sl    core.SecurityList
+		rules []core.IngressSecurityRule
+	}
+	var plans []plannedUpdate
 	for _, sl := range slResp.Items {
 		if sl.Id == nil {
 			log.Printf("[defense] skipping security list with nil Id in VCN %s", vcnID)
@@ -182,7 +195,7 @@ func (s *Server) disableDefense(ctx context.Context, tenantID int64, vcnID strin
 		}
 
 		// Restore: load the original rules saved during enable.
-		// If none saved (legacy), fall back to adding an allow-all rule.
+		// If none saved (legacy), fail closed unless allowAllFallback is explicitly set.
 		var restoredRules []core.IngressSecurityRule
 		if origStr, err := s.store.GetConfig(defenseOriginalRulesPrefix + vcnID + "_" + *sl.Id); err == nil && origStr != "" {
 			if err := json.Unmarshal([]byte(origStr), &restoredRules); err != nil {
@@ -191,6 +204,9 @@ func (s *Server) disableDefense(ctx context.Context, tenantID int64, vcnID strin
 			}
 		}
 		if restoredRules == nil {
+			if !allowAllFallback {
+				return fmt.Errorf("saved original rules missing or corrupt for security list %s; refusing to insert 0.0.0.0/0 allow-all rule without allow_all_fallback=true", *sl.Id)
+			}
 			// Check if an allow-all rule already exists before appending.
 			hasAllowAll := false
 			for _, r := range sl.IngressSecurityRules {
@@ -208,12 +224,14 @@ func (s *Server) disableDefense(ctx context.Context, tenantID int64, vcnID strin
 				})
 			}
 		}
-
+		plans = append(plans, plannedUpdate{sl: sl, rules: restoredRules})
+	}
+	for _, p := range plans {
 		updateReq := core.UpdateSecurityListRequest{
-			SecurityListId: sl.Id,
+			SecurityListId: p.sl.Id,
 			UpdateSecurityListDetails: core.UpdateSecurityListDetails{
-				IngressSecurityRules: restoredRules,
-				EgressSecurityRules:  sl.EgressSecurityRules,
+				IngressSecurityRules: p.rules,
+				EgressSecurityRules:  p.sl.EgressSecurityRules,
 			},
 		}
 		if _, err := vcn.UpdateSecurityList(ctx, updateReq); err != nil {
@@ -233,6 +251,36 @@ func (s *Server) disableDefense(ctx context.Context, tenantID int64, vcnID strin
 		s.setConfig(defenseOriginalRulesPrefix+vcnID+"_"+*sl.Id, "")
 	}
 	return nil
+}
+
+func (s *Server) handleDefenseStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID, _ := strconv.ParseInt(r.URL.Query().Get("tenant_id"), 10, 64)
+	vcnID := strings.TrimSpace(r.URL.Query().Get("vcn_id"))
+	if tenantID == 0 || vcnID == "" {
+		jsonErr(w, "tenant_id and vcn_id required")
+		return
+	}
+	scope := strconv.FormatInt(tenantID, 10) + "_" + vcnID
+	enabled, _ := s.store.GetConfig("defense_enabled_" + scope)
+	cidrsRaw, _ := s.store.GetConfig("defense_cidrs_" + scope)
+	cidrs := []string{}
+	if strings.TrimSpace(cidrsRaw) != "" {
+		for _, c := range strings.Split(cidrsRaw, ",") {
+			if c = strings.TrimSpace(c); c != "" {
+				cidrs = append(cidrs, c)
+			}
+		}
+	}
+	jsonOK(w, map[string]interface{}{
+		"enabled":   enabled == "true",
+		"tenant_id": tenantID,
+		"vcn_id":    vcnID,
+		"cidrs":     cidrs,
+	})
 }
 
 func (s *Server) handleIPBlacklist(w http.ResponseWriter, r *http.Request) {

@@ -259,7 +259,7 @@ function updateMarkers(tenants, instances) {
     const label = `${displayRegion}: ${group.count} (${group.running} running)`
 
     const marker = L.marker([lat, lng], { icon }).addTo(markerLayer)
-    marker.bindTooltip(label, { direction: 'top', offset: [0, -8] })
+    marker.bindTooltip(escapeHtml(label), { direction: 'top', offset: [0, -8] })
   }
 }
 
@@ -275,7 +275,7 @@ function updateCityMarkers(cities) {
     const label = [c.city, c.area, c.country].filter(Boolean).join(', ')
       || `${c.lat.toFixed(2)}, ${c.lng.toFixed(2)}`
     const subtitle = [c.org, c.asn].filter(Boolean).join(' / ')
-    const tooltip = `${label}${subtitle ? ' — ' + subtitle : ''} (${c.count})`
+    const tooltip = `${escapeHtml(label)}${subtitle ? ' — ' + escapeHtml(subtitle) : ''} (${escapeHtml(c.count)})`
 
     const color = '#8b5cf6'
     const icon = L.divIcon({

@@ -31,6 +31,9 @@ func (s *Server) handleIpData(w http.ResponseWriter, r *http.Request) {
 		jsonOK(w, map[string]interface{}{"data": list})
 
 	case http.MethodPost:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		var req struct {
 			Action   string `json:"action"`
 			TenantID int64  `json:"tenant_id"`
@@ -47,7 +50,14 @@ func (s *Server) handleIpData(w http.ResponseWriter, r *http.Request) {
 		// Special action: load OCI instance IPs
 		if req.Action == "load_oci" {
 			if req.TenantID == 0 {
-				s.safeGo(func() { s.handleIpDataLoadOCIGlobal(r) })
+				if !s.loadOCIRunning.CompareAndSwap(false, true) {
+					jsonErrStatus(w, "global OCI IP load already running", http.StatusConflict)
+					return
+				}
+				s.safeGo(func() {
+					defer s.loadOCIRunning.Store(false)
+					s.handleIpDataLoadOCIGlobal(r)
+				})
 				jsonOK(w, map[string]string{"status": "started"})
 				return
 			}
@@ -110,7 +120,10 @@ func (s *Server) handleIpData(w http.ResponseWriter, r *http.Request) {
 // tenant asynchronously.
 func (s *Server) handleIpDataLoadOCIGlobal(r *http.Request) {
 	_ = r
-	ctx := context.Background()
+	ctx := s.stopCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Clear only entries previously imported from OCI.
 	existing, _ := s.store.ListIpData(0, "oracle")
 	for _, d := range existing {
@@ -229,10 +242,31 @@ func (s *Server) handleIpDataByID(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPut:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		var data db.IpData
 		if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
 			s.apiErr(w, r, "invalid body: ", err)
 			return
+		}
+		existing, gerr := s.store.GetIpDataByID(id)
+		if gerr != nil {
+			s.apiErr(w, r, "get ip data: ", gerr)
+			return
+		}
+		if existing == nil {
+			jsonErr(w, "ip data not found")
+			return
+		}
+		if data.CIDR == existing.CIDR && data.Lat == 0 && data.Lng == 0 && data.Country == "" {
+			data.Lat = existing.Lat
+			data.Lng = existing.Lng
+			data.Country = existing.Country
+			data.Area = existing.Area
+			data.City = existing.City
+			data.Org = existing.Org
+			data.Asn = existing.Asn
 		}
 		data.ID = id
 		if err := s.store.UpdateIpData(&data); err != nil {
@@ -243,6 +277,9 @@ func (s *Server) handleIpDataByID(w http.ResponseWriter, r *http.Request) {
 		jsonOK(w, data)
 
 	case http.MethodDelete:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		if err := s.store.DeleteIpData(id); err != nil {
 			s.apiErr(w, r, "delete ip data: ", err)
 			return

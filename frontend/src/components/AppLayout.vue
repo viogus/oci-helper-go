@@ -25,8 +25,8 @@
             <span>{{ $t('menu.resources') }}</span>
           </template>
           <el-menu-item index="/instances">{{ $t('menu.instances') }}</el-menu-item>
-          <el-menu-item index="/instances/create">{{ $t('menu.create') }}</el-menu-item>
-          <el-menu-item index="/instances/batch-create">{{ $t('menu.batchCreate') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/instances/create">{{ $t('menu.create') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/instances/batch-create">{{ $t('menu.batchCreate') }}</el-menu-item>
           <el-menu-item index="/ips">{{ $t('menu.publicIPs') }}</el-menu-item>
           <el-menu-item index="/volumes">{{ $t('menu.bootVolumes') }}</el-menu-item>
           <el-menu-item index="/limits">{{ $t('menu.limits') }}</el-menu-item>
@@ -39,17 +39,17 @@
             <el-icon><Connection /></el-icon>
             <span>{{ $t('menu.network') }}</span>
           </template>
-          <el-menu-item index="/security-rules">{{ $t('menu.securityRules') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/security-rules">{{ $t('menu.securityRules') }}</el-menu-item>
           <el-menu-item index="/traffic">{{ $t('menu.traffic') }}</el-menu-item>
-          <el-menu-item index="/cloudflare">{{ $t('menu.cloudflare') }}</el-menu-item>
-          <el-menu-item index="/vnc">{{ $t('menu.vnc') }}</el-menu-item>
-          <el-menu-item index="/shell">{{ $t('menu.shell') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/cloudflare">{{ $t('menu.cloudflare') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/vnc">{{ $t('menu.vnc') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/shell">{{ $t('menu.shell') }}</el-menu-item>
           <el-menu-item index="/vcns">{{ $t('menu.vcns') }}</el-menu-item>
           <el-menu-item index="/ip-pool">{{ $t('menu.ipPool') }}</el-menu-item>
           <el-menu-item index="/defense">{{ $t('menu.defense') }}</el-menu-item>
         </el-sub-menu>
 
-        <el-sub-menu index="tasks-sub">
+        <el-sub-menu v-if="auth.user?.role === 'admin'" index="tasks-sub">
           <template #title>
             <el-icon><Timer /></el-icon>
             <span>{{ $t('menu.tasks') }}</span>
@@ -65,20 +65,20 @@
             <span>{{ $t('menu.system') }}</span>
           </template>
           <el-menu-item index="/tenants">{{ $t('menu.tenants') }}</el-menu-item>
-          <el-menu-item index="/ai-chat">{{ $t('menu.aiChat') }}</el-menu-item>
-          <el-menu-item index="/logs">{{ $t('menu.logs') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/ai-chat">{{ $t('menu.aiChat') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/logs">{{ $t('menu.logs') }}</el-menu-item>
           <el-menu-item index="/system-metrics">{{ $t('menu.systemMetrics') }}</el-menu-item>
-          <el-menu-item index="/audit">{{ $t('menu.audit') }}</el-menu-item>
-          <el-menu-item index="/users">{{ $t('menu.users') }}</el-menu-item>
-          <el-menu-item index="/ssh-keys">{{ $t('menu.sshKeys') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/audit">{{ $t('menu.audit') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/users">{{ $t('menu.users') }}</el-menu-item>
+          <el-menu-item v-if="auth.user?.role === 'admin'" index="/ssh-keys">{{ $t('menu.sshKeys') }}</el-menu-item>
           <el-menu-item index="/stock-alerts">{{ $t('menu.stockAlerts') }}</el-menu-item>
         </el-sub-menu>
 
-        <el-menu-item index="/backup">
+        <el-menu-item v-if="auth.user?.role === 'admin'" index="/backup">
           <el-icon><Upload /></el-icon>
           <template #title>{{ $t('menu.backup') }}</template>
         </el-menu-item>
-        <el-menu-item index="/settings">
+        <el-menu-item v-if="auth.user?.role === 'admin'" index="/settings">
           <el-icon><Setting /></el-icon>
           <template #title>{{ $t('menu.settings') }}</template>
         </el-menu-item>

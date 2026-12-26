@@ -250,7 +250,7 @@
         <el-form-item label="TTL">
           <el-input-number
             v-model="recordForm.ttl"
-            :min="60"
+            :min="1"
             :max="86400"
             :step="60"
             controls-position="right"
@@ -308,7 +308,7 @@
           </el-select>
         </el-form-item>
         <el-form-item label="CF Config">
-          <el-select v-model="bindingForm.cfCfgId" clearable placeholder="(token fallback)" style="width: 100%">
+          <el-select v-model="bindingForm.cfCfgId" clearable placeholder="(token fallback)" style="width: 100%" @change="onBindingCfgChange">
             <el-option v-for="c in cfConfigs" :key="c.id" :label="c.name" :value="c.id" />
           </el-select>
         </el-form-item>
@@ -316,7 +316,7 @@
           <el-switch v-model="bindingForm.proxied" />
         </el-form-item>
         <el-form-item label="TTL">
-          <el-input-number v-model="bindingForm.ttl" :min="1" :max="2147483647" :step="60" controls-position="right" />
+          <el-input-number v-model="bindingForm.ttl" :min="1" :max="86400" :step="60" controls-position="right" />
         </el-form-item>
         <el-form-item label="Enabled">
           <el-switch v-model="bindingForm.enabled" />
@@ -333,7 +333,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, computed, watch } from 'vue'
+import { ref, reactive, onMounted, computed } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   listZones, listRecords, createRecord, updateRecord, deleteRecord,
@@ -486,8 +486,10 @@ async function handleDelete(row) {
     await deleteRecord(selectedZoneId.value, row.id, selectedCfgId.value || undefined)
     ElMessage.success('Record deleted')
     await loadRecords()
-  } catch {
-    // User cancelled or error
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') {
+      ElMessage.error(e.response?.data?.error || 'Failed to delete record')
+    }
   }
 }
 
@@ -613,11 +615,11 @@ async function loadBindingZones() {
   }
 }
 
-// Reload the zone picker whenever the binding's CF config changes.
-watch(() => bindingForm.cfCfgId, () => {
+// Reload the zone picker when the user explicitly changes the binding's CF config.
+function onBindingCfgChange() {
   bindingForm.zoneId = ''
   loadBindingZones()
-})
+}
 
 async function loadBindings() {
   bindingsLoading.value = true
@@ -732,8 +734,10 @@ async function handleDeleteBinding(row) {
     await deleteBinding(row.id)
     ElMessage.success('Binding deleted')
     await loadBindings()
-  } catch {
-    // cancelled or error
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') {
+      ElMessage.error('Delete binding failed: ' + (e.response?.data?.error || e.message))
+    }
   }
 }
 </script>

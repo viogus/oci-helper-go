@@ -4,16 +4,25 @@ services:
     container_name: oci-helper
     restart: unless-stopped
     ports:
-      - "8818:8818"
+      # Bind to localhost by default; place behind an HTTPS reverse proxy for remote access.
+      - "127.0.0.1:8818:8818"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
     volumes:
       - oci-helper-data:/app/oci-helper
     environment:
       - OCI_USERNAME=admin
       # OCI_PASSWORD is auto-generated on first start if unset; set a strong password here to persist across restarts.
       # - OCI_PASSWORD=your-strong-password-here
-      # OCI_SSH_KEY_ENCRYPTION_KEY: base64-encoded 32-byte AES key for SSH private key encryption.
+      # OCI_SSH_KEY_ENCRYPTION_KEY: base64-encoded 32-byte AES key for at-rest encryption.
       # Generate: openssl rand -base64 32
-      # Without this, SSH keys encrypted this session are lost on restart.
+      # If unset, a generated key is persisted inside SQLite (weaker than an external env key).
       # - OCI_SSH_KEY_ENCRYPTION_KEY=
       # OCI_SESSION_KEY: optional base64 32-byte key; set it to keep logins
       # valid across restarts. Generate: openssl rand -base64 32

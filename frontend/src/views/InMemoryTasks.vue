@@ -279,6 +279,9 @@
             <el-form-item label="域名前缀">
               <el-input v-model="form.domain_prefix" placeholder="sub" />
             </el-form-item>
+            <el-form-item label="主域名（可选）">
+              <el-input v-model="form.domain" placeholder="example.com" />
+            </el-form-item>
             <el-form-item label="代理">
               <el-switch v-model="form.enable_proxy" />
             </el-form-item>
@@ -364,6 +367,7 @@ const form = reactive({
   change_cf_dns: false,
   selected_domain_cfg_id: null,
   domain_prefix: '',
+  domain: '',
   enable_proxy: false,
   ttl: 120,
   remark: '',
@@ -434,7 +438,7 @@ async function loadInstances(tenantId) {
   }
   loadingInstances.value = true
   try {
-    const res = await get('/instances', { tenant_id: tenantId })
+    const res = await get('/instances', { tenant_id: tenantId, size: 500 })
     instances.value = res.data || []
   } catch (e) {
     const msg = e.response?.data?.error || e.message
@@ -459,6 +463,7 @@ function openAddDialog() {
   form.change_cf_dns = false
   form.selected_domain_cfg_id = null
   form.domain_prefix = ''
+  form.domain = ''
   form.enable_proxy = false
   form.ttl = 120
   form.remark = ''
@@ -509,6 +514,7 @@ async function handleAdd() {
       payload.change_cf_dns = form.change_cf_dns
       payload.selected_domain_cfg_id = form.selected_domain_cfg_id
       payload.domain_prefix = form.domain_prefix
+      payload.domain = form.domain
       payload.enable_proxy = form.enable_proxy
       payload.ttl = form.ttl
       payload.remark = form.remark

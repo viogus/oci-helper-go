@@ -397,8 +397,8 @@ async function loadDialogVCNs() {
   if (!form.tenantId) return
   vcnsLoading.value = true
   try {
-    const res = await get('/vcns', { tenant_id: form.tenantId })
-    vcns.value = Array.isArray(res) ? res : []
+    const res = await get('/vcns', { tenant_id: form.tenantId, size: 100 })
+    vcns.value = Array.isArray(res) ? res : (res?.data || [])
   } catch (e) {
     vcns.value = []
   }

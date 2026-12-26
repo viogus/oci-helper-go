@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -43,16 +44,35 @@ func (s *Server) clearTenantInfoCache() {
 
 // tenantUserInfo is a lightweight user representation for the tenant info response.
 type tenantUserInfo struct {
-	ID, Name, Email, LifecycleState string
-	IsMFA, EmailVerified            bool
-	TimeCreated, LastLogin          string
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Email          string `json:"email"`
+	LifecycleState string `json:"lifecycleState"`
+	IsMFA          bool   `json:"isMfa"`
+	EmailVerified  bool   `json:"emailVerified"`
+	TimeCreated    string `json:"timeCreated"`
+	LastLogin      string `json:"lastLogin"`
 }
 
 // --- tenants ---
 
+func redactTenantForRole(t db.Tenant, isAdmin bool) db.Tenant {
+	if isAdmin {
+		return t
+	}
+	t.KeyFile = ""
+	t.Fingerprint = ""
+	t.UserOCID = ""
+	return t
+}
+
 func (s *Server) handleTenants(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		isAdmin := false
+		if sess := s.auth.GetSession(r); sess != nil && sess.Role == "admin" {
+			isAdmin = true
+		}
 		keyword := r.URL.Query().Get("keyword")
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 		if page < 1 {
@@ -79,7 +99,7 @@ func (s *Server) handleTenants(w http.ResponseWriter, r *http.Request) {
 		rows := make([]tenantRow, 0, len(list))
 		for _, t := range list {
 			planType, _ := s.store.GetConfig("tenant_plan_type_" + strconv.FormatInt(t.ID, 10))
-			rows = append(rows, tenantRow{Tenant: t, PlanType: planType})
+			rows = append(rows, tenantRow{Tenant: redactTenantForRole(t, isAdmin), PlanType: planType})
 		}
 		jsonOK(w, map[string]interface{}{"data": rows, "total": total, "page": page, "size": size})
 	case http.MethodPost:
@@ -95,14 +115,8 @@ func (s *Server) handleTenants(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, "name, tenancyOcid, region, and keyFile are required")
 			return
 		}
-		// Validate OCI connectivity before saving
-		tCopy := t
-		keyPath := t.KeyFile
-		if !filepath.IsAbs(keyPath) {
-			keyPath = filepath.Join(s.cfg.KeysDir, keyPath)
-		}
-		tCopy.KeyFile = keyPath
-		client, err := ociclient.NewClient(&tCopy, "")
+		// Validate OCI connectivity before saving (with keysDir containment check).
+		client, err := clientForTenant(&t, s.cfg.KeysDir, "")
 		if err != nil {
 			s.clientSafeErrReq(w, r, "OCI client error", err)
 			return
@@ -217,10 +231,25 @@ func (s *Server) handleTenantByID(w http.ResponseWriter, r *http.Request) {
 		}
 		// Notification settings stored in config table
 		if req.NotifyTG != nil {
-			s.store.SetConfig(fmt.Sprintf("tenant_ntg_%d", id), *req.NotifyTG)
+			if err := s.store.SetConfig(fmt.Sprintf("tenant_ntg_%d", id), strings.TrimSpace(*req.NotifyTG)); err != nil {
+				s.apiErr(w, r, "save tenant telegram notify: ", err)
+				return
+			}
 		}
 		if req.NotifyDingtalk != nil {
-			s.store.SetConfig(fmt.Sprintf("tenant_ndtalk_%d", id), *req.NotifyDingtalk)
+			dtVal := strings.TrimSpace(*req.NotifyDingtalk)
+			if !strings.Contains(dtVal, "***") {
+				if dtVal != "" {
+					if err := validateDingTalkWebhook(dtVal); err != nil {
+						jsonErr(w, err.Error())
+						return
+					}
+				}
+				if err := s.store.SetConfig(fmt.Sprintf("tenant_ndtalk_%d", id), dtVal); err != nil {
+					s.apiErr(w, r, "save tenant dingtalk notify: ", err)
+					return
+				}
+			}
 		}
 		if err := s.store.UpdateTenantBasic(id, t.Name, t.Region); err != nil {
 			s.apiErr(w, r, "update tenant: ", err)
@@ -235,7 +264,12 @@ func (s *Server) handleTenantByID(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, "not found")
 			return
 		}
-		jsonOK(w, t)
+		isAdmin := false
+		if sess := s.auth.GetSession(r); sess != nil && sess.Role == "admin" {
+			isAdmin = true
+		}
+		redacted := redactTenantForRole(*t, isAdmin)
+		jsonOK(w, &redacted)
 	case http.MethodDelete:
 		if err := s.store.DeleteTenantCascade(id); err != nil {
 			s.apiErr(w, r, "delete tenant: ", err)
@@ -263,11 +297,41 @@ func (s *Server) handleTenantInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isAdmin := false
+	if sess := s.auth.GetSession(r); sess != nil && sess.Role == "admin" {
+		isAdmin = true
+	}
+	projectInfo := func(raw map[string]interface{}) map[string]interface{} {
+		if isAdmin {
+			return raw
+		}
+		cp := make(map[string]interface{}, len(raw))
+		for k, v := range raw {
+			if k == "notificationRecipients" || k == "proxy_url" || k == "users" {
+				continue
+			}
+			if k == "tenant" {
+				if tp, ok := v.(*db.Tenant); ok && tp != nil {
+					red := redactTenantForRole(*tp, false)
+					cp[k] = &red
+					continue
+				}
+				if tv, ok := v.(db.Tenant); ok {
+					cp[k] = redactTenantForRole(tv, false)
+					continue
+				}
+			}
+			cp[k] = v
+		}
+		return cp
+	}
+
 	// Check in-memory cache (10-minute TTL).
 	s.tenantInfoMu.RLock()
 	if entry, ok := s.tenantInfoCache[id]; ok && time.Now().Before(entry.expiresAt) {
+		data := entry.data
 		s.tenantInfoMu.RUnlock()
-		jsonOK(w, entry.data)
+		jsonOK(w, projectInfo(data))
 		return
 	}
 	s.tenantInfoMu.RUnlock()
@@ -284,8 +348,9 @@ func (s *Server) handleTenantInfo(w http.ResponseWriter, r *http.Request) {
 
 	client, err := s.clientFor(t)
 	if err != nil {
+		red := redactTenantForRole(*t, isAdmin)
 		jsonOK(w, map[string]interface{}{
-			"tenant":        t,
+			"tenant":        &red,
 			"regions":       []string{},
 			"instanceStats": map[string]int{},
 		})
@@ -440,7 +505,7 @@ func (s *Server) handleTenantInfo(w http.ResponseWriter, r *http.Request) {
 		notificationRecipients = append(notificationRecipients, tg)
 	}
 	if dtalk, err := s.store.GetConfig(fmt.Sprintf("tenant_ndtalk_%d", id)); err == nil && dtalk != "" {
-		notificationRecipients = append(notificationRecipients, dtalk)
+		notificationRecipients = append(notificationRecipients, "dingtalk:"+maskSecret(dtalk))
 	}
 
 	// Notification test mode — always false for now (simplified).
@@ -477,7 +542,7 @@ func (s *Server) handleTenantInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	s.tenantInfoMu.Unlock()
 
-	jsonOK(w, resp)
+	jsonOK(w, projectInfo(resp))
 }
 
 // --- instances ---
@@ -523,6 +588,9 @@ func trimTenantSuffix(path, suffix string) string {
 func (s *Server) handleTenantUsers(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 	idStr := trimTenantSuffix(r.URL.Path, "/users")
@@ -861,12 +929,18 @@ func (s *Server) handleTenantProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxyURL := strings.TrimSpace(req.ProxyURL)
+	auditProxy := ""
 	if proxyURL != "" {
 		u, err := url.Parse(proxyURL)
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			jsonErr(w, "proxy_url must be an http(s) URL with a host")
 			return
 		}
+		if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()) {
+			jsonErr(w, "proxy_url target address is not allowed")
+			return
+		}
+		auditProxy = u.Redacted()
 	}
 	configKey := fmt.Sprintf("tenant_proxy_%d", id)
 	if err := s.store.SetConfig(configKey, proxyURL); err != nil {
@@ -874,8 +948,30 @@ func (s *Server) handleTenantProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateTenantInfo(id)
-	s.audit(id, "tenant:proxy", proxyURL, r)
+	s.audit(id, "tenant:proxy", auditProxy, r)
 	jsonOK(w, map[string]string{"status": "ok"})
+}
+
+// finalizeUniqueKeyFile atomically links tmpPath to a non-colliding filename
+// inside keysDir using os.Link so concurrent uploads can never clobber an
+// existing tenant's private key.
+func finalizeUniqueKeyFile(tmpPath, keysDir, filename string) (string, string, error) {
+	ext := filepath.Ext(filename)
+	base := strings.TrimSuffix(filename, ext)
+	candidate := filename
+	for attempt := 0; attempt < 20; attempt++ {
+		dst := filepath.Join(keysDir, candidate)
+		err := os.Link(tmpPath, dst)
+		if err == nil {
+			_ = os.Remove(tmpPath)
+			return candidate, dst, nil
+		}
+		if !os.IsExist(err) {
+			return "", "", err
+		}
+		candidate = fmt.Sprintf("%s_%d_%d%s", base, time.Now().UnixNano(), attempt, ext)
+	}
+	return "", "", fmt.Errorf("could not allocate unique key filename for %s", filename)
 }
 
 // ── G9: Bulk Upload Config ──────────────────────────────────────────────
@@ -907,25 +1003,17 @@ func (s *Server) handleTenantUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate unique filename if not provided (sanitized against path traversal)
+	// Sanitize filename (reject traversal / "." / "..")
 	filename := filepath.Base(handler.Filename)
-	if filename == "" {
+	if filename == "" || filename == "." || filename == ".." {
 		filename = fmt.Sprintf("upload_%d.pem", time.Now().UnixNano())
 	}
-	keyPath := filepath.Join(s.cfg.KeysDir, filename)
-	if err := os.WriteFile(keyPath, buf, 0600); err != nil {
-		s.apiErr(w, r, "save key file: ", err)
+	if !strings.HasSuffix(strings.ToLower(filename), ".pem") {
+		jsonErr(w, "only .pem key files allowed")
 		return
 	}
-	// Clean up key file on validation or DB failure
-	removeFile := true
-	defer func() {
-		if removeFile {
-			os.Remove(keyPath)
-		}
-	}()
 
-	// Parse tenant fields from form
+	// Parse tenant fields from form before touching disk
 	tenant := &db.Tenant{
 		Name:        r.FormValue("name"),
 		TenancyOCID: r.FormValue("tenancy_ocid"),
@@ -939,9 +1027,40 @@ func (s *Server) handleTenantUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate OCI connectivity before saving
+	// Write to a temporary file and validate BEFORE replacing any existing key
+	// file so a failed upload never overwrites or deletes an active key.
+	if err := os.MkdirAll(s.cfg.KeysDir, 0700); err != nil {
+		s.apiErr(w, r, "create keys dir: ", err)
+		return
+	}
+	tmpFile, err := os.CreateTemp(s.cfg.KeysDir, ".upload-*.pem")
+	if err != nil {
+		s.apiErr(w, r, "save temp key file: ", err)
+		return
+	}
+	tmpPath := tmpFile.Name()
+	tmpRemoved := false
+	defer func() {
+		if !tmpRemoved {
+			ociclient.PurgePEMCache(tmpPath)
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(buf); err != nil {
+		tmpFile.Close()
+		s.apiErr(w, r, "write temp key file: ", err)
+		return
+	}
+	if err := tmpFile.Chmod(0600); err != nil {
+		tmpFile.Close()
+		s.apiErr(w, r, "chmod temp key file: ", err)
+		return
+	}
+	tmpFile.Close()
+
+	// Validate OCI connectivity against the temp file
 	tCopy := *tenant
-	tCopy.KeyFile = keyPath
+	tCopy.KeyFile = tmpPath
 	client, err := ociclient.NewClient(&tCopy, "")
 	if err != nil {
 		s.apiErr(w, r, "oci client: ", err)
@@ -952,11 +1071,23 @@ func (s *Server) handleTenantUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var keyPath string
+	filename, keyPath, err = finalizeUniqueKeyFile(tmpPath, s.cfg.KeysDir, filename)
+	if err != nil {
+		s.apiErr(w, r, "finalize key file: ", err)
+		return
+	}
+	tenant.KeyFile = filename
+	tmpRemoved = true
+	ociclient.PurgePEMCache(keyPath)
+	ociclient.PurgePEMCache(tmpPath)
+
 	if err := s.store.CreateTenant(tenant); err != nil {
+		_ = os.Remove(keyPath)
+		ociclient.PurgePEMCache(keyPath)
 		s.apiErr(w, r, "create tenant: ", err)
 		return
 	}
-	removeFile = false
 	s.audit(tenant.ID, "tenant:upload", tenant.Name, r)
 	jsonOK(w, tenant)
 }

@@ -40,9 +40,9 @@ cmd/server/main.go            # Entry: config.Load → db.New → handler.New �
 internal/
   config/config.go             # env → Config struct; auto-generates password if unset
   db/
-    sqlite.go                  # modernc.org/sqlite (pure Go, WAL mode, busy_timeout=5s, max 1 conn)
+    sqlite.go                  # modernc.org/sqlite (pure Go, WAL mode, busy_timeout=5s, max 4 conns, _txlock=immediate)
     models.go                  # Tenant/Instance/Task/AuditLog/ConfigKV/CfCfg/IpData/SSHKey/User/... structs
-    migrate.go                 # versioned schema migrations (v1..v9)
+    migrate.go                 # versioned schema migrations (v1..v11)
     queries.go                 # Raw SQL CRUD (no ORM)
   oci/client.go                # OCI Go SDK v65 wrapper: compute/vcn/identity/blockstorage + more
     client_create.go           # instance creation helpers
@@ -67,8 +67,8 @@ internal/
 ### Key design decisions
 
 - **No CGO**: `CGO_ENABLED=0`, `modernc.org/sqlite` (pure Go SQLite), `FROM scratch`. Binary is fully static.
-- **SQLite WAL mode, single connection**: `?_journal=WAL&_busy_timeout=5000` with `SetMaxOpenConns(1)`. WAL for concurrent reads, single writer avoids SQLite busy errors.
-- **Auth middleware pattern**: `withAuth(f)` wraps handlers, checks session cookie. Login uses HTTP Basic Auth to set cookie. No JWT — the cookie is a JSON session, HMAC-SHA256-signed then AES-256-GCM-encrypted, base64-encoded, 24h TTL. CSRF token required on state-changing methods. Sessions invalidated server-side on logout via version bump.
+- **SQLite WAL mode, immediate tx lock**: `?_journal=WAL&_busy_timeout=5000&_txlock=immediate` with `SetMaxOpenConns(4)`. WAL supports concurrent reads while immediate write transactions avoid SQLite busy errors.
+- **Auth middleware pattern**: `withAuth(f)` wraps handlers, checks session cookie. Login uses HTTP Basic Auth to set cookie. No JWT — the cookie is a JSON session, HMAC-SHA256-signed then AES-256-GCM-encrypted, base64-encoded, 24h TTL. CSRF token required on state-changing methods. Sessions invalidated server-side on logout via `revoked_sessions` table and on password reset/delete/restore via `*_session_min_iat` timestamps.
 - **MFA cache**: `mfa_enabled`/`mfa_secret` are cached in-memory (`s.mfaCache`); `refreshMFACache()` must be called after any direct config change (including backup restore).
 - **OCI client per call**: `oci.NewClient(tenant)` creates fresh OCI SDK clients on each sync. Not pooled or cached. Tenant stores key file path in DB.
 - **Frontend embedding**: `//go:embed all:dist/*` embeds SPA into binary. `fs.Sub` strips `dist/` prefix. Served as `/` catch-all behind API routes. Rebuilt in Docker from `frontend/`; `internal/handler/dist` is committed for local builds.
@@ -94,15 +94,15 @@ API routes registered first in `routes()` (handler.go), then SPA catch-all. Nota
 | Method | Path | Auth | Handler |
 |--------|------|:---:|---------|
 | POST | `/api/login` / `/api/logout` | Basic / — | `handleLogin` / `handleLogout` |
-| GET/POST | `/api/config` | Session | `handleConfig` |
-| GET/POST | `/api/tenants` + `/api/tenants/` (by id) | Session | `handleTenants`, `handleTenantByID` |
-| GET/POST | `/api/instances` + `/api/instances/` (actions) | Session | `handleInstances`, `handleInstanceAction` |
-| POST | `/api/sync/{tenantId}` | Session | `handleSync` |
-| GET | `/api/tasks`, `/api/audit`, `/api/system/metrics`, `/api/metrics` | Session | per-feature handlers |
-| POST | `/api/ai/chat` (+ `/api/ai/chat/cache`) | Session | `handleAIChat` (SSE stream) |
+| GET/POST | `/api/config` | Session / Admin (`POST`) | `handleConfig` |
+| GET/POST | `/api/tenants` + `/api/tenants/` (by id) | Session / Admin (mut) | `handleTenants`, `handleTenantByID` |
+| GET/POST | `/api/instances` + `/api/instances/` (actions) | Session / Admin (mut) | `handleInstances`, `handleInstanceAction` |
+| POST | `/api/sync/{tenantId}` | Admin | `handleSync` |
+| GET | `/api/tasks`, `/api/audit`, `/api/system/metrics`, `/api/metrics` | Session / Admin (`audit`) | per-feature handlers |
+| POST | `/api/ai/chat` (+ `/api/ai/chat/cache`) | Admin | `handleAIChat` (SSE stream) |
 | POST | `/api/telegram/webhook` | secret token | `handleTelegramWebhook` |
-| POST | `/api/backup` / `/api/restore` | Session | `handleBackup` / `handleRestore` |
-| GET | `/api/logs/ws`, `/api/shell/ws`, `/api/instances/vnc/proxy` | Session | WebSocket handlers |
+| POST | `/api/backup` / `/api/restore` | Admin | `handleBackup` / `handleRestore` |
+| GET | `/api/logs/ws`, `/api/shell/ws`, `/api/instances/vnc/proxy` | Admin | WebSocket handlers |
 
 ### Docker
 
@@ -111,7 +111,7 @@ API routes registered first in `routes()` (handler.go), then SPA catch-all. Nota
 - **User**: `nobody` (UID 65534)
 - **Image**: ghcr.io/viogus/oci-helper-go (amd64 + arm64, built by GitHub Actions on push to main)
 - **docker-compose.yml**: memory limit 128M, healthcheck via `oci-helper health` command
-- **CI**: `.github/workflows/build.yml` — docker buildx multi-arch + push to ghcr.io (no test step; run `go test ./...` locally)
+- **CI**: `.github/workflows/build.yml` — `test` job runs `go vet`, targeted `go test -race`, `go test ./...`, `npm ci`, `npm audit --omit=dev --audit-level=high`, and `npm run build` before `build` publishes multi-arch images to `ghcr.io`
 
 ### Environment variables
 

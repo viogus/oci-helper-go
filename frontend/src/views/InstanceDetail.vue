@@ -7,7 +7,7 @@
     </div>
 
     <!-- Action buttons -->
-    <div v-if="inst.id" class="action-bar">
+    <div v-if="inst.id && isAdmin" class="action-bar">
       <el-button
         v-if="inst.state === 'STOPPED' || inst.state === 'TERMINATED'"
         type="success"
@@ -134,7 +134,7 @@
 
     <!-- Instance ↔ DNS bindings: which Cloudflare DNS names this instance's
          public IP is synced to. Auto-sync / change-IP update exactly these. -->
-    <el-card style="margin-top:12px">
+    <el-card v-if="isAdmin" style="margin-top:12px">
       <template #header>
         <div class="autosync-header">
           <span>Cloudflare DNS Bindings</span>
@@ -214,7 +214,7 @@
             <el-switch v-model="enableProxy" />
           </el-form-item>
           <el-form-item label="TTL">
-            <el-input-number v-model="ttl" :min="1" :max="2147483647" />
+            <el-input-number v-model="ttl" :min="1" :max="86400" />
           </el-form-item>
           <el-form-item label="备注">
             <el-input v-model="remark" />
@@ -304,7 +304,7 @@
           </el-select>
         </el-form-item>
         <el-form-item label="CF Config">
-          <el-select v-model="bindingForm.cfCfgId" clearable placeholder="(token fallback)" style="width:100%">
+          <el-select v-model="bindingForm.cfCfgId" clearable placeholder="(token fallback)" style="width:100%" @change="onBindingCfgChange">
             <el-option v-for="c in cfConfigs" :key="c.id" :label="c.name" :value="c.id" />
           </el-select>
         </el-form-item>
@@ -312,7 +312,7 @@
           <el-switch v-model="bindingForm.proxied" />
         </el-form-item>
         <el-form-item label="TTL">
-          <el-input-number v-model="bindingForm.ttl" :min="1" :max="2147483647" :step="60" controls-position="right" />
+          <el-input-number v-model="bindingForm.ttl" :min="1" :max="86400" :step="60" controls-position="right" />
         </el-form-item>
         <el-form-item label="Enabled">
           <el-switch v-model="bindingForm.enabled" />
@@ -329,15 +329,18 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { get, post } from '../api/index.js'
 import { listBindings, createBinding, updateBinding, deleteBinding, listZones as cfListZones } from '../api/cloudflare.js'
 import { instanceAction } from '../api/instances.js'
+import { useAuthStore } from '../stores/auth.js'
 
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
+const isAdmin = computed(() => authStore.user?.role === 'admin')
 const loading = ref(true)
 const inst = ref({})
 const regionName = ref('')
@@ -389,9 +392,11 @@ onMounted(async () => {
         regionName.value = tRes?.region || tRes?.homeRegion || ''
       } catch {}
     }
-    const cfRes = await get('/cloudflare/cfgs')
-    cfConfigs.value = cfRes?.data || []
-    await Promise.all([loadBindings(), loadZones()])
+    if (isAdmin.value) {
+      const cfRes = await get('/cloudflare/cfgs')
+      cfConfigs.value = cfRes?.data || []
+      await Promise.all([loadBindings(), loadZones()])
+    }
   } catch {}
   loading.value = false
 })
@@ -405,7 +410,7 @@ async function requestTerminateCaptcha() {
   let target = ''
   try {
     const cfg = await get('/config')
-    if (cfg.telegram_chat_id) {
+    if (cfg.telegram_token && cfg.telegram_chat_id) {
       recipient = 'telegram'
       target = String(cfg.telegram_chat_id)
     } else if (cfg.dingtalk_webhook) {
@@ -428,7 +433,9 @@ async function requestTerminateCaptcha() {
       'Verification Code',
       { confirmButtonText: 'Terminate', cancelButtonText: 'Cancel', inputPlaceholder: '6-digit code' }
     )
-    return { code: (value || '').trim(), target }
+    const code = (value || '').trim()
+    if (!code) return null
+    return { code, target }
   } catch {
     return null
   }
@@ -454,7 +461,7 @@ async function handleShrinkDisk() {
       instance_id: decodeURIComponent(route.params.id),
       retain_bl: false,
       retain_nat_gw: false
-    })
+    }, { timeout: 620000 })
     ElMessage.success('Shrink disk completed')
   } catch (e) {
     ElMessage.error(e.response?.data?.error || 'Shrink disk failed')
@@ -519,14 +526,17 @@ async function handleNetbootStop() {
 async function doAction(action) {
   acting.value = action
   const id = decodeURIComponent(route.params.id)
-  let extra = {}
+  const extra = { tenantId: inst.value.tenantId }
   if (action === 'terminate') {
     const captcha = await requestTerminateCaptcha()
-    if (!captcha) {
+    if (captcha === null) {
       acting.value = ''
       return // cancelled or send failed
     }
-    extra = { captchaCode: captcha.code, captchaTarget: captcha.target }
+    if (captcha) {
+      extra.captchaCode = captcha.code
+      extra.captchaTarget = captcha.target
+    }
   }
   try {
     await instanceAction(id, action, extra)
@@ -564,7 +574,7 @@ async function doChangeIp() {
       enable_proxy: enableProxy.value,
       ttl: ttl.value,
       remark: remark.value
-    })
+    }, { timeout: 180000 })
     ElMessage.success(res?.message || 'Change IP task created')
     changeIpDialog.value = false
   } catch (e) {
@@ -631,7 +641,7 @@ async function confirmConfigUpdate() {
       shape: configForm.value.shape || '',
       ocpus: Number(configForm.value.ocpus) || 1,
       memory_gb: Number(configForm.value.memoryGB) || 1
-    })
+    }, { timeout: 180000 })
     ElMessage.success('Instance config updated')
     configDialogVisible.value = false
   } catch (e) {
@@ -687,11 +697,11 @@ async function loadBindingZones() {
   }
 }
 
-// Reload the zone picker whenever the binding's CF config changes.
-watch(() => bindingForm.cfCfgId, () => {
+// Reload the zone picker when the user explicitly changes the binding's CF config.
+function onBindingCfgChange() {
   bindingForm.zoneId = ''
   loadBindingZones()
-})
+}
 
 async function loadZones() {
   try {
@@ -794,8 +804,10 @@ async function handleDeleteBinding(row) {
     await deleteBinding(row.id)
     ElMessage.success('Binding deleted')
     await loadBindings()
-  } catch {
-    // cancelled or error
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') {
+      ElMessage.error('Delete binding failed: ' + (e.response?.data?.error || e.message))
+    }
   }
 }
 </script>

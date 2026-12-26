@@ -176,10 +176,12 @@ async function doGenerate() {
     })
     generatedKey.value = res.public_key || ''
     ElMessage.success('Keypair generated')
-    // Refresh key list and auto-select the new key
+    // Refresh key list and auto-select the newly generated key (newest is index 0)
     await loadSSHKeys()
-    if (sshKeys.value.length > 0) {
-      form.sshKeyId = sshKeys.value[sshKeys.value.length - 1].id
+    if (res.id) {
+      form.sshKeyId = res.id
+    } else if (sshKeys.value.length > 0) {
+      form.sshKeyId = sshKeys.value[0].id
     }
   } catch (e) {
     ElMessage.error(e.response?.data?.error || 'Failed to generate keypair')

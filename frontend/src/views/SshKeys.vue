@@ -12,7 +12,7 @@
         <input
           ref="pemInput"
           type="file"
-          accept=".pem"
+          accept=".pem,.pub"
           style="display:none"
           @change="onPemFilePicked"
         />
@@ -44,8 +44,8 @@
       </el-table-column>
       <el-table-column :label="$t('sshKeys.type')" width="100">
         <template #default="{ row }">
-          <el-tag v-if="row.key_type" size="small" :type="row.key_type === 'ed25519' ? 'success' : 'primary'">
-            {{ row.key_type.toUpperCase() }}
+          <el-tag v-if="keyTypeLabel(row)" size="small" :type="keyTypeLabel(row) === 'ED25519' ? 'success' : 'primary'">
+            {{ keyTypeLabel(row) }}
           </el-tag>
           <span v-else>-</span>
         </template>
@@ -53,13 +53,13 @@
       <el-table-column :label="$t('sshKeys.publicKey')" min-width="250">
         <template #default="{ row }">
           <div class="key-cell">
-            <code class="key-text">{{ truncate(row.public_key, 60) }}</code>
+            <code class="key-text">{{ truncate(row.publicKey || row.public_key, 60) }}</code>
             <el-button
-              v-if="row.public_key"
+              v-if="row.publicKey || row.public_key"
               type="primary"
               link
               size="small"
-              @click="copyKey(row.public_key)"
+              @click="copyKey(row.publicKey || row.public_key)"
             >
               Copy
             </el-button>
@@ -157,6 +157,15 @@ const genForm = reactive({
 
 // Upload
 const generatingInDialog = ref(false)
+
+function keyTypeLabel(row) {
+  if (row.key_type) return row.key_type.toUpperCase()
+  const pub = row.publicKey || row.public_key || ''
+  if (pub.startsWith('ssh-ed25519')) return 'ED25519'
+  if (pub.startsWith('ssh-rsa')) return 'RSA'
+  if (pub.startsWith('ecdsa-')) return 'ECDSA'
+  return ''
+}
 
 function truncate(val, max) {
   if (!val) return '-'

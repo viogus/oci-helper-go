@@ -57,7 +57,34 @@ type tgDefenseState struct {
 	Step     string // "tenant" | "vcn" | "cidr" | "confirm"
 	TenantID int64
 	VcnID    string
+	VcnList  []string
 	CIDRs    []string
+	Disable  bool
+}
+
+var blockedSSHExtraCIDRs = func() []*net.IPNet {
+	cidrs := []string{"100.64.0.0/10", "0.0.0.0/8", "192.0.0.0/24", "240.0.0.0/4"}
+	var nets []*net.IPNet
+	for _, c := range cidrs {
+		if _, n, err := net.ParseCIDR(c); err == nil {
+			nets = append(nets, n)
+		}
+	}
+	return nets
+}()
+
+func isBlockedSSHHostIP(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		for _, n := range blockedSSHExtraCIDRs {
+			if n.Contains(ip4) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ── System metrics ───────────────────────────────────────────────────
@@ -201,6 +228,9 @@ func (s *Server) tgTerminateDo(bot *telegram.Bot, chatID int64, messageID int, c
 		_ = bot.AnswerCallbackQuery(callbackID, "OCI client error")
 		return
 	}
+	if inst.Region != "" {
+		client.SetRegion(inst.Region)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
@@ -305,8 +335,17 @@ func (s *Server) tgSSHConfig(bot *telegram.Bot, chatID int64, text string) {
 		bot.SendMessage(chatID, "端口无效，请使用数字 (1-65535)。")
 		return
 	}
+	host := strings.TrimSpace(fields[1])
+	if ip := net.ParseIP(host); ip != nil && isBlockedSSHHostIP(ip) {
+		bot.SendMessage(chatID, "不允许连接内网、回环或保留地址。")
+		return
+	}
+	if strings.EqualFold(host, "localhost") {
+		bot.SendMessage(chatID, "不允许连接内网、回环或保留地址。")
+		return
+	}
 	conn := &tgSSHConn{
-		Host:     fields[1],
+		Host:     host,
 		Port:     port,
 		Username: fields[3],
 		Password: fields[4],
@@ -321,7 +360,9 @@ func (s *Server) tgSSHConfig(bot *telegram.Bot, chatID int64, text string) {
 var tgInteractiveCommands = []string{
 	"vi", "vim", "nano", "emacs", "top", "htop", "less", "more",
 	"tail -f", "watch", "ssh", "telnet", "ftp", "mysql", "psql",
-	"python", "node", "irb", "php -a", "bash", "sh", "su", "sudo",
+	"python", "python3", "perl", "ruby", "lua", "awk", "gawk", "nawk",
+	"node", "irb", "php -a", "bash", "sh", "dash", "zsh", "ash", "ksh", "csh", "fish",
+	"socat", "nc", "ncat", "su", "sudo",
 }
 
 // tgSSHValidateCommand returns an error message if the command must be
@@ -382,19 +423,63 @@ func (s *Server) tgSSHExec(bot *telegram.Bot, chatID int64, text string) {
 
 	// Password auth over SSH with TOFU host-key verification (same trust
 	// model as the web shell): first connection pins the key, mismatches
-	// after that are rejected.
+	// after that are rejected. Resolve DNS and verify every returned IP before
+	// dialing validated literal IPs directly to prevent DNS rebinding SSRF.
 	addr := net.JoinHostPort(conn.Host, strconv.Itoa(conn.Port))
+	var dialIPs []string
+	if ip := net.ParseIP(conn.Host); ip != nil {
+		if isBlockedSSHHostIP(ip) {
+			bot.SendMessage(chatID, "❌ 不允许连接内网、回环或保留地址。")
+			return
+		}
+		dialIPs = []string{ip.String()}
+	} else {
+		if strings.EqualFold(conn.Host, "localhost") {
+			bot.SendMessage(chatID, "❌ 不允许连接内网、回环或保留地址。")
+			return
+		}
+		resCtx, resCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		addrs, err := net.DefaultResolver.LookupIPAddr(resCtx, conn.Host)
+		resCancel()
+		if err != nil || len(addrs) == 0 {
+			bot.SendMessage(chatID, "❌ SSH 主机解析失败。")
+			return
+		}
+		for _, a := range addrs {
+			if isBlockedSSHHostIP(a.IP) {
+				bot.SendMessage(chatID, "❌ 不允许连接内网、回环或保留地址。")
+				return
+			}
+			dialIPs = append(dialIPs, a.IP.String())
+		}
+	}
 	cfg := &gossh.ClientConfig{
 		User:            conn.Username,
 		Auth:            []gossh.AuthMethod{gossh.Password(conn.Password)},
 		HostKeyCallback: tofuHostKeyCallback("tg|" + addr),
 		Timeout:         10 * time.Second,
 	}
-	client, err := gossh.Dial("tcp", addr, cfg)
-	if err != nil {
+	var rawConn net.Conn
+	var err error
+	for _, dip := range dialIPs {
+		rawConn, err = net.DialTimeout("tcp", net.JoinHostPort(dip, strconv.Itoa(conn.Port)), 10*time.Second)
+		if err == nil {
+			break
+		}
+	}
+	if err != nil || rawConn == nil {
 		bot.SendMessage(chatID, "❌ SSH 连接失败: "+err.Error())
 		return
 	}
+	_ = rawConn.SetDeadline(time.Now().Add(10 * time.Second))
+	sshConn, chans, reqs, err := gossh.NewClientConn(rawConn, addr, cfg)
+	if err != nil {
+		_ = rawConn.Close()
+		bot.SendMessage(chatID, "❌ SSH 连接失败: "+err.Error())
+		return
+	}
+	_ = rawConn.SetDeadline(time.Time{})
+	client := gossh.NewClient(sshConn, chans, reqs)
 	defer client.Close()
 
 	session, err := client.NewSession()
@@ -416,8 +501,10 @@ func (s *Server) tgSSHExec(bot *telegram.Bot, chatID int64, text string) {
 		ch <- result{string(out), err}
 	}()
 
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
 	select {
-	case <-time.After(30 * time.Second):
+	case <-timer.C:
 		_ = session.Close()
 		bot.SendMessage(chatID, "⏱️ 命令执行超时（超过 30 秒）。")
 	case res := <-ch:
@@ -460,10 +547,18 @@ func parseCIDRList(text string) []string {
 }
 
 func (s *Server) tgDefenseTenantList(bot *telegram.Bot, chatID int64, messageID int) {
+	s.tgDefenseTenantListMode(bot, chatID, messageID, false)
+}
+
+func (s *Server) tgDefenseTenantListMode(bot *telegram.Bot, chatID int64, messageID int, disable bool) {
 	tenants, _ := s.store.ListTenants()
 	if len(tenants) == 0 {
 		tgSend(bot, chatID, messageID, "没有可用的租户配置。", nil)
 		return
+	}
+	cbPrefix := "defense:tenant"
+	if disable {
+		cbPrefix = "defense:disable:tenant"
 	}
 	var rows [][]telegram.InlineKeyboardButton
 	for _, t := range tenants {
@@ -472,7 +567,7 @@ func (s *Server) tgDefenseTenantList(bot *telegram.Bot, chatID int64, messageID 
 			label = label[:30] + "…"
 		}
 		rows = append(rows, []telegram.InlineKeyboardButton{{
-			Text: label, CallbackData: fmt.Sprintf("defense:tenant:%d", t.ID),
+			Text: label, CallbackData: fmt.Sprintf("%s:%d", cbPrefix, t.ID),
 		}})
 	}
 	rows = append(rows, []telegram.InlineKeyboardButton{{Text: "\U0001f519 返回", CallbackData: "defense"}})
@@ -499,58 +594,64 @@ func (s *Server) tgDefenseVcnList(bot *telegram.Bot, chatID int64, messageID int
 	if disable {
 		prefix = "defense:disable:vcn"
 	}
+	var vcnIDs []string
 	var rows [][]telegram.InlineKeyboardButton
 	for i, v := range vcns {
 		if i >= 15 {
 			break
 		}
+		if v.Id == nil || *v.Id == "" {
+			continue
+		}
 		name := ""
 		if v.DisplayName != nil {
 			name = *v.DisplayName
-		} else if v.Id != nil {
+		} else {
 			name = *v.Id
-		}
-		if name == "" {
-			continue
 		}
 		if len(name) > 30 {
 			name = name[:30] + "…"
 		}
-		if v.Id == nil {
-			continue
-		}
+		idx := len(vcnIDs)
+		vcnIDs = append(vcnIDs, *v.Id)
+		// Use short index callback_data so full OCI VCN OCIDs never exceed Telegram's 64-byte limit.
 		rows = append(rows, []telegram.InlineKeyboardButton{{
-			Text: name, CallbackData: fmt.Sprintf("%s:%d:%s", prefix, tenantID, *v.Id),
+			Text: name, CallbackData: fmt.Sprintf("%s:%d:%d", prefix, tenantID, idx),
 		}})
 	}
+	tgDefenseMu.Lock()
+	tgDefenseStates[chatID] = &tgDefenseState{Step: "vcn", TenantID: tenantID, VcnList: vcnIDs, Disable: disable}
+	tgDefenseMu.Unlock()
 	rows = append(rows, []telegram.InlineKeyboardButton{{Text: "\U0001f519 返回", CallbackData: "defense"}})
 	tgSend(bot, chatID, messageID, "🛡 防御模式 — 选择 VCN:", &telegram.InlineKeyboardMarkup{InlineKeyboard: rows})
 }
 
-func (s *Server) tgDefenseConfirm(bot *telegram.Bot, chatID int64, messageID int, st *tgDefenseState, disable bool) {
+func (s *Server) tgDefenseConfirm(bot *telegram.Bot, chatID int64, messageID int, st tgDefenseState, disable bool) {
 	if disable {
 		kb := telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
-			{{Text: "✅ 确认关闭", CallbackData: fmt.Sprintf("defense:disable:confirm:%d:%s", st.TenantID, st.VcnID)}},
+			{{Text: "✅ 确认关闭", CallbackData: fmt.Sprintf("defense:disable:confirm:%d", st.TenantID)}},
 			{{Text: "\U0001f519 返回", CallbackData: "defense"}},
 		}}
 		tgSend(bot, chatID, messageID, "🛡 确认关闭防御模式？将恢复原始入站规则。", &kb)
 		return
 	}
 	kb := telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
-		{{Text: "✅ 确认启用", CallbackData: fmt.Sprintf("defense:confirm:%d:%s", st.TenantID, st.VcnID)}},
+		{{Text: "✅ 确认启用", CallbackData: fmt.Sprintf("defense:confirm:%d", st.TenantID)}},
 		{{Text: "\U0001f519 返回", CallbackData: "defense"}},
 	}}
 	tgSend(bot, chatID, messageID, fmt.Sprintf("🛡 确认启用防御模式？\n\n封禁 %d 个 CIDR:\n%s", len(st.CIDRs), strings.Join(st.CIDRs, "\n")), &kb)
 }
 
-func (s *Server) tgDefenseEnableDo(bot *telegram.Bot, chatID int64, messageID int, callbackID string, tenantID int64, vcnID string) {
+func (s *Server) tgDefenseEnableDo(bot *telegram.Bot, chatID int64, messageID int, callbackID string, tenantID int64) {
 	tgDefenseMu.Lock()
 	st := tgDefenseStates[chatID]
-	if st == nil {
+	if tenantID <= 0 || st == nil || st.Disable || st.Step != "confirm" || st.TenantID != tenantID || st.VcnID == "" || len(st.CIDRs) == 0 {
 		tgDefenseMu.Unlock()
+		tgSend(bot, chatID, messageID, "会话已过期，请重新选择防御模式。", nil)
 		return
 	}
-	cidrs := st.CIDRs
+	vcnID := st.VcnID
+	cidrs := append([]string(nil), st.CIDRs...)
 	delete(tgDefenseStates, chatID)
 	tgDefenseMu.Unlock()
 
@@ -560,14 +661,27 @@ func (s *Server) tgDefenseEnableDo(bot *telegram.Bot, chatID int64, messageID in
 		tgSend(bot, chatID, messageID, "❌ 启用防御失败: "+err.Error(), nil)
 		return
 	}
+	s.audit(tenantID, "defense:enable", vcnID, nil)
 	tgSend(bot, chatID, messageID, fmt.Sprintf("✅ 防御模式已启用，已封禁 %d 个 IP。", n), nil)
 }
 
-func (s *Server) tgDefenseDisableDo(bot *telegram.Bot, chatID int64, messageID int, callbackID string, tenantID int64, vcnID string) {
+func (s *Server) tgDefenseDisableDo(bot *telegram.Bot, chatID int64, messageID int, callbackID string, tenantID int64) {
+	tgDefenseMu.Lock()
+	st := tgDefenseStates[chatID]
+	if tenantID <= 0 || st == nil || !st.Disable || st.Step != "confirm" || st.TenantID != tenantID || st.VcnID == "" {
+		tgDefenseMu.Unlock()
+		tgSend(bot, chatID, messageID, "会话已过期，请重新选择防御模式。", nil)
+		return
+	}
+	vcnID := st.VcnID
+	delete(tgDefenseStates, chatID)
+	tgDefenseMu.Unlock()
+
 	_ = bot.AnswerCallbackQuery(callbackID, "Disabling defense...")
-	if err := s.disableDefense(context.Background(), tenantID, vcnID); err != nil {
+	if err := s.disableDefense(context.Background(), tenantID, vcnID, false); err != nil {
 		tgSend(bot, chatID, messageID, "❌ 关闭防御失败: "+err.Error(), nil)
 		return
 	}
+	s.audit(tenantID, "defense:disable", vcnID, nil)
 	tgSend(bot, chatID, messageID, "✅ 防御模式已关闭，规则已恢复。", nil)
 }

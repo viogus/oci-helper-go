@@ -14,7 +14,7 @@ export function deleteSSHKey(id) {
 }
 
 export function startVNC(data) {
-  return post('/instances/vnc', data)
+  return post('/instances/vnc', data, { timeout: 120000 })
 }
 
 export function stopVNC(data) {
@@ -22,5 +22,5 @@ export function stopVNC(data) {
 }
 
 export function waitVNC(params) {
-  return get('/instances/vnc/wait', params)
+  return get('/instances/vnc/wait', params, { timeout: 180000 })
 }

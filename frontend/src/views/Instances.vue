@@ -647,7 +647,7 @@ function handleDropdownAction(row, command) {
 
 async function handleAction(instance, action, extra = {}) {
   try {
-    await instanceAction(instance.id, action, extra)
+    await instanceAction(instance.id, action, { tenantId: instance.tenantId, ...extra })
     ElMessage.success(`Action "${action}" sent to ${instance.name}`)
     await loadInstances()
   } catch (e) {
@@ -678,7 +678,7 @@ async function handleTerminate(instance) {
   let target = ''
   try {
     const cfg = await get('/config')
-    if (cfg.telegram_chat_id) {
+    if (cfg.telegram_token && cfg.telegram_chat_id) {
       recipient = 'telegram'
       target = String(cfg.telegram_chat_id)
     } else if (cfg.dingtalk_webhook) {
@@ -766,14 +766,19 @@ async function handleChangeBootVolume() {
 // ---------------------------------------------------------------------------
 async function handleBatchStart() {
   if (selectedRows.value.length === 0) return
-  const ids = selectedRows.value.map((r) => r.id)
-  const tid = selectedRows.value[0].tenantId
+  const byTenant = new Map()
+  for (const r of selectedRows.value) {
+    if (!byTenant.has(r.tenantId)) byTenant.set(r.tenantId, [])
+    byTenant.get(r.tenantId).push(r.id)
+  }
   try {
-    await batchStart({
-      tenantId: tid,
-      instanceIds: ids
-    })
-    ElMessage.success(`Batch start requested for ${ids.length} instance(s)`)
+    for (const [tid, ids] of byTenant.entries()) {
+      await batchStart({
+        tenantId: tid,
+        instanceIds: ids
+      })
+    }
+    ElMessage.success(`Batch start requested for ${selectedRows.value.length} instance(s)`)
     selectedRows.value = []
     await loadInstances()
   } catch (e) {
@@ -794,14 +799,53 @@ async function handleBatchTerminate() {
         type: 'warning'
       }
     )
+    let recipient = null
+    let target = ''
+    try {
+      const cfg = await get('/config')
+      if (cfg.telegram_token && cfg.telegram_chat_id) {
+        recipient = 'telegram'
+        target = String(cfg.telegram_chat_id)
+      } else if (cfg.dingtalk_webhook) {
+        recipient = 'dingtalk'
+        target = 'dingtalk'
+      }
+    } catch {}
+    let ok = 0
     for (const inst of selectedRows.value) {
+      const extra = { tenantId: inst.tenantId }
+      if (recipient) {
+        try {
+          await post('/captcha/send', { recipient, target })
+          const { value } = await ElMessageBox.prompt(
+            `Enter the verification code sent via ${recipient} to terminate "${inst.name}":`,
+            'Verification Code',
+            {
+              confirmButtonText: 'Terminate',
+              cancelButtonText: 'Skip',
+              inputPlaceholder: '6-digit code'
+            }
+          )
+          const code = (value || '').trim()
+          if (!code) continue
+          extra.captchaCode = code
+          extra.captchaTarget = target
+        } catch (err) {
+          if (err === 'cancel' || err === 'close') continue
+          ElMessage.error('Failed to send verification code: ' + (err.response?.data?.error || err.message))
+          continue
+        }
+      }
       try {
-        await instanceAction(inst.id, 'terminate')
+        await instanceAction(inst.id, 'terminate', extra)
+        ok++
       } catch (e) {
-        console.error(`Failed to terminate ${inst.name}:`, e)
+        ElMessage.error(`Failed to terminate ${inst.name}: ` + (e.response?.data?.error || e.message))
       }
     }
-    ElMessage.success(`Termination requested for ${selectedRows.value.length} instance(s)`)
+    if (ok > 0) {
+      ElMessage.success(`Termination requested for ${ok} instance(s)`)
+    }
     selectedRows.value = []
     await loadInstances()
   } catch {
@@ -816,11 +860,22 @@ async function handleCheckAlive() {
   }
   checkAliveLoading.value = true
   try {
-    const res = await checkAlive({
-      tenant_id: selectedRows.value[0].tenantId,
-      instance_ids: selectedRows.value.map(r => r.id)
-    })
-    checkAliveResults.value = res.results || []
+    const byTenant = new Map()
+    for (const r of selectedRows.value) {
+      if (!byTenant.has(r.tenantId)) byTenant.set(r.tenantId, [])
+      byTenant.get(r.tenantId).push(r.id)
+    }
+    const combined = []
+    for (const [tid, ids] of byTenant.entries()) {
+      const res = await checkAlive({
+        tenant_id: tid,
+        instance_ids: ids
+      })
+      if (Array.isArray(res?.results)) {
+        combined.push(...res.results)
+      }
+    }
+    checkAliveResults.value = combined
     checkAliveVisible.value = true
   } catch (e) {
     ElMessage.error(e.response?.data?.error || e.message)
@@ -889,11 +944,11 @@ async function handleAutoRescue(row) {
     const res = await post('/instances/auto-rescue', {
       tenant_id: row.tenantId,
       instance_id: row.id
-    })
+    }, { timeout: 620000 })
     ElMessage.success(res.message || 'Auto rescue completed')
     await loadInstances()
   } catch (e) {
-    if (e !== 'cancel') {
+    if (e !== 'cancel' && e !== 'close') {
       ElMessage.error(e.response?.data?.error || 'Auto rescue failed')
     }
   }

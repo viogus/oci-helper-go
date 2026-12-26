@@ -122,16 +122,33 @@ func (s *Server) handleTenantUploadBatch(w http.ResponseWriter, r *http.Request,
 			}
 			seen[cfg.Name] = true
 			keyName := filepath.Base(cfg.KeyFile)
+			if keyName == "" || keyName == "." || keyName == ".." || !strings.HasSuffix(strings.ToLower(keyName), ".pem") {
+				results = append(results, itemResult{Name: cfg.Name, Status: "failed", Error: "invalid key file name"})
+				continue
+			}
 			keyPath := filepath.Join(s.cfg.KeysDir, keyName)
+			tmpPath := ""
+			validateKey := keyName
 			if content, ok := keyFiles[keyName]; ok {
 				if err := os.MkdirAll(s.cfg.KeysDir, 0700); err != nil {
 					results = append(results, itemResult{Name: cfg.Name, Status: "failed", Error: err.Error()})
 					continue
 				}
-				if err := os.WriteFile(keyPath, content, 0600); err != nil {
+				tf, err := os.CreateTemp(s.cfg.KeysDir, ".upload-*.pem")
+				if err != nil {
 					results = append(results, itemResult{Name: cfg.Name, Status: "failed", Error: err.Error()})
 					continue
 				}
+				tmpPath = tf.Name()
+				if _, err := tf.Write(content); err != nil {
+					tf.Close()
+					_ = os.Remove(tmpPath)
+					results = append(results, itemResult{Name: cfg.Name, Status: "failed", Error: err.Error()})
+					continue
+				}
+				_ = tf.Chmod(0600)
+				tf.Close()
+				validateKey = filepath.Base(tmpPath)
 			}
 			tenant := &db.Tenant{
 				Name:        cfg.Name,
@@ -139,35 +156,60 @@ func (s *Server) handleTenantUploadBatch(w http.ResponseWriter, r *http.Request,
 				TenancyOCID: cfg.TenancyOCID,
 				Fingerprint: cfg.Fingerprint,
 				Region:      cfg.Region,
-				KeyFile:     keyName,
+				KeyFile:     validateKey,
 			}
-			client, err := ociclient.NewClient(tenant, "")
+			client, err := clientForTenant(tenant, s.cfg.KeysDir, "")
 			if err == nil {
 				err = client.ValidateCredentials(r.Context(), cfg.TenancyOCID)
 			}
 			if err != nil {
-				results = append(results, itemResult{Name: cfg.Name, Status: "failed", Error: err.Error()})
+				if tmpPath != "" {
+					ociclient.PurgePEMCache(tmpPath)
+					_ = os.Remove(tmpPath)
+				}
+				results = append(results, itemResult{Name: cfg.Name, Status: "failed", Error: "validation failed"})
 				continue
 			}
+			if tmpPath != "" {
+				var finErr error
+				keyName, keyPath, finErr = finalizeUniqueKeyFile(tmpPath, s.cfg.KeysDir, keyName)
+				if finErr != nil {
+					ociclient.PurgePEMCache(tmpPath)
+					_ = os.Remove(tmpPath)
+					results = append(results, itemResult{Name: cfg.Name, Status: "failed", Error: finErr.Error()})
+					continue
+				}
+				ociclient.PurgePEMCache(tmpPath)
+				ociclient.PurgePEMCache(keyPath)
+			}
+			tenant.KeyFile = keyName
 			if err := s.store.CreateTenant(tenant); err != nil {
+				if tmpPath != "" {
+					_ = os.Remove(keyPath)
+					ociclient.PurgePEMCache(keyPath)
+				}
 				results = append(results, itemResult{Name: cfg.Name, Status: "failed", Error: err.Error()})
 				continue
 			}
-			go func(t *db.Tenant) {
-				defer recoverBackground("uploadcfg-validate")
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			tCopy := *tenant
+			s.safeGo(func() {
+				parentCtx := s.stopCtx
+				if parentCtx == nil {
+					parentCtx = context.Background()
+				}
+				ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 				defer cancel()
-				client, err := s.clientFor(t)
+				client, err := s.clientFor(&tCopy)
 				if err != nil {
 					return
 				}
-				if err := s.store.SetTenantAccountStatus(t.ID, "ACTIVE"); err != nil {
+				if err := s.store.SetTenantAccountStatus(tCopy.ID, "ACTIVE"); err != nil {
 					log.Printf("[uploadcfg] SetTenantAccountStatus: %v", err)
 				}
 				if sub, err := client.GetSubscriptionInfo(ctx); err == nil && sub != nil && sub.PlanType != "" {
-					_ = s.store.SetConfig(fmt.Sprintf("tenant_plan_type_%d", t.ID), string(sub.PlanType))
+					_ = s.store.SetConfig(fmt.Sprintf("tenant_plan_type_%d", tCopy.ID), string(sub.PlanType))
 				}
-			}(tenant)
+			})
 			s.audit(tenant.ID, "tenant:upload-batch", cfg.Name, r)
 			results = append(results, itemResult{Name: cfg.Name, Status: "success"})
 		}

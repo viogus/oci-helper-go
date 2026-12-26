@@ -12,7 +12,40 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Go vet and tests
+        run: |
+          go vet ./...
+          go test -race -timeout 60s ./internal/cloudflare/... ./internal/db/... ./internal/auth/... ./internal/dingtalk/... ./internal/telegram/...
+          go test -timeout 60s ./...
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
+          npm run build
+
   build:
+    needs: test
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -52,4 +85,4 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           tags: ${{ steps.meta.outputs.tags }}
           push: true
-          provenance: false
+          provenance: mode=min

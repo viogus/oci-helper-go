@@ -359,8 +359,8 @@ async function loadVCNs() {
   if (!form.tenantId) return
   loadingVCNs.value = true
   try {
-    const res = await get('/vcns', { tenant_id: form.tenantId })
-    vcns.value = Array.isArray(res) ? res : []
+    const res = await get('/vcns', { tenant_id: form.tenantId, size: 100 })
+    vcns.value = Array.isArray(res) ? res : (res?.data || [])
   } catch (e) {
     ElMessage.error('无法加载 VCN')
     vcns.value = []

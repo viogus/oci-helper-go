@@ -7,7 +7,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -22,6 +25,45 @@ type logWSMsg struct {
 	Data  string   `json:"data,omitempty"`
 	Time  string   `json:"time,omitempty"`
 	Lines []string `json:"lines,omitempty"`
+}
+
+// resolveAllowedLogFile validates path against allowed log directories and
+// explicitly denies KeysDir (even when nested under /app/oci-helper).
+func (s *Server) resolveAllowedLogFile(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	cleanPath, evalErr := filepath.EvalSymlinks(raw)
+	if evalErr != nil {
+		cleanPath = filepath.Clean(raw)
+	}
+	// Never allow reading files from the OCI keys directory.
+	if s.cfg.KeysDir != "" {
+		keysClean := filepath.Clean(s.cfg.KeysDir)
+		if evalKeys, err := filepath.EvalSymlinks(keysClean); err == nil {
+			keysClean = evalKeys
+		}
+		if cleanPath == keysClean || strings.HasPrefix(cleanPath, keysClean+string(os.PathSeparator)) {
+			return "", false
+		}
+	}
+	allowed := []string{
+		"/app/oci-helper/",
+		"/var/log/",
+	}
+	if s.cfg.DBPath != "" {
+		dbDir := filepath.Dir(filepath.Clean(s.cfg.DBPath))
+		if evalDBDir, err := filepath.EvalSymlinks(dbDir); err == nil {
+			dbDir = evalDBDir
+		}
+		allowed = append(allowed, dbDir+string(os.PathSeparator))
+	}
+	for _, prefix := range allowed {
+		if strings.HasPrefix(cleanPath, prefix) {
+			return cleanPath, true
+		}
+	}
+	return "", false
 }
 
 // handleLogWS streams log file updates over WebSocket.
@@ -40,6 +82,14 @@ func (s *Server) handleLogWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(4096)
+
+	var wsWriteMu sync.Mutex
+	sendMsg := func(msg logWSMsg) error {
+		wsWriteMu.Lock()
+		defer wsWriteMu.Unlock()
+		return sendLogWS(conn, msg)
+	}
 
 	// 60s read deadline, reset on pong
 	conn.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -49,9 +99,19 @@ func (s *Server) handleLogWS(w http.ResponseWriter, r *http.Request) {
 	})
 
 	logFile := s.cfg.LogFile
-	f, err := os.Open(logFile)
+	if logFile == "" {
+		sendMsg(logWSMsg{Type: "error", Data: "log file not configured"})
+		return
+	}
+	resolvedLog, pathOK := s.resolveAllowedLogFile(logFile)
+	if !pathOK {
+		sendMsg(logWSMsg{Type: "error", Data: "log file outside allowed directories"})
+		return
+	}
+	f, err := os.Open(resolvedLog)
 	if err != nil {
-		sendLogWS(conn, logWSMsg{Type: "error", Data: "Cannot open log file: " + err.Error()})
+		s.logf(r, "wslog open error: %v", err)
+		sendMsg(logWSMsg{Type: "error", Data: "cannot open log file"})
 		return
 	}
 	// Use closure-based defer so the latest f is always closed on exit,
@@ -62,10 +122,10 @@ func (s *Server) handleLogWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Send last N lines as initial batch
-	initLines := readLastNLines(f, tail)
+	// Send last N lines as initial batch (bounded to last 1 MiB)
+	initLines, _, _ := readBoundedLogTail(resolvedLog, tail, 1<<20)
 	if len(initLines) > 0 {
-		sendLogWS(conn, logWSMsg{Type: "init", Lines: initLines})
+		sendMsg(logWSMsg{Type: "init", Lines: initLines})
 	}
 
 	// Seek to end for live tail
@@ -74,6 +134,8 @@ func (s *Server) handleLogWS(w http.ResponseWriter, r *http.Request) {
 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	pingTicker := time.NewTicker(25 * time.Second)
+	defer pingTicker.Stop()
 
 	// Read goroutine to detect client disconnect
 	done := make(chan struct{})
@@ -88,37 +150,58 @@ func (s *Server) handleLogWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// Reuse a bounded scanner buffer across ticks instead of allocating 1 MiB every 500ms.
+	scanBuf := make([]byte, 64*1024)
+
 	for {
 		select {
 		case <-done:
 			return
+		case <-pingTicker.C:
+			wsWriteMu.Lock()
+			conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			err := conn.WriteMessage(websocket.PingMessage, nil)
+			wsWriteMu.Unlock()
+			if err != nil {
+				return
+			}
 		case <-ticker.C:
-			fi, err := os.Stat(logFile)
+			fi, err := os.Stat(resolvedLog)
 			if err != nil {
 				continue
 			}
 			if fi.Size() < lastSize {
-				// File was truncated/rotated — reopen to get the new inode.
-				if err := sendLogWS(conn, logWSMsg{Type: "reset"}); err != nil {
+				// File was truncated/rotated — re-validate path containment and reopen.
+				if err := sendMsg(logWSMsg{Type: "reset"}); err != nil {
 					return
 				}
 				f.Close()
-				var openErr error
-				f, openErr = os.Open(logFile)
-				if openErr != nil {
-					sendLogWS(conn, logWSMsg{Type: "error", Data: "Cannot reopen log: " + openErr.Error()})
+				f = nil
+				revalidated, pathOK := s.resolveAllowedLogFile(logFile)
+				if !pathOK {
+					sendMsg(logWSMsg{Type: "error", Data: "log file outside allowed directories"})
 					return
+				}
+				resolvedLog = revalidated
+				var openErr error
+				f, openErr = os.Open(resolvedLog)
+				if openErr != nil {
+					s.logf(r, "wslog reopen error: %v", openErr)
+					sendMsg(logWSMsg{Type: "error", Data: "cannot reopen log file"})
+					return
+				}
+				if newFI, statErr := f.Stat(); statErr == nil {
+					fi = newFI
 				}
 				lastSize = 0
 			}
 			if fi.Size() > lastSize {
 				f.Seek(lastSize, io.SeekStart)
 				scanner := bufio.NewScanner(f)
-				// 1MB buffer for long lines
-				scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+				scanner.Buffer(scanBuf, 256*1024)
 				for scanner.Scan() {
 					line := scanner.Text()
-					if err := sendLogWS(conn, logWSMsg{
+					if err := sendMsg(logWSMsg{
 						Type: "line",
 						Data: line,
 						Time: time.Now().Format(time.RFC3339),
@@ -126,10 +209,49 @@ func (s *Server) handleLogWS(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				}
+				if sErr := scanner.Err(); sErr != nil {
+					log.Printf("[wslog] scan error: %v", sErr)
+				}
 				lastSize, _ = f.Seek(0, io.SeekCurrent)
 			}
 		}
 	}
+}
+
+// readBoundedLogTail reads up to maxBytes from the end of path and returns the
+// last tail lines without loading unbounded files into memory.
+func readBoundedLogTail(path string, tail int, maxBytes int64) ([]string, bool, bool) {
+	if tail <= 0 {
+		return nil, false, true
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return nil, false, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, false
+	}
+	defer f.Close()
+	truncated := false
+	readSize := fi.Size()
+	if readSize > maxBytes {
+		readSize = maxBytes
+		truncated = true
+		if _, err := f.Seek(-readSize, io.SeekEnd); err != nil {
+			return nil, false, false
+		}
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return nil, false, false
+	}
+	lines := strings.Split(string(buf), "\n")
+	start := 0
+	if len(lines) > tail {
+		start = len(lines) - tail
+	}
+	return lines[start:], truncated, true
 }
 
 func sendLogWS(conn *websocket.Conn, msg logWSMsg) error {

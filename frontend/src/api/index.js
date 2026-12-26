@@ -59,8 +59,8 @@ api.interceptors.response.use(
 )
 
 // helper: GET JSON
-export async function get(path, params = {}) {
-  const res = await api.get(path, { params })
+export async function get(path, params = {}, config = {}) {
+  const res = await api.get(path, { ...config, params })
   return res.data
 }
 
@@ -71,9 +71,10 @@ export async function post(path, data = {}, config = {}) {
 }
 
 // helper: POST FormData
-export async function upload(path, formData) {
+export async function upload(path, formData, config = {}) {
   const res = await api.post(path, formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
+    ...config,
+    headers: { 'Content-Type': 'multipart/form-data', ...(config.headers || {}) }
   })
   return res.data
 }

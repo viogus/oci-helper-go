@@ -71,7 +71,9 @@ func (s *Server) notifySync(tenantID int64, message string) {
 			}
 		}
 		if webhook, _ := s.store.GetConfig(fmt.Sprintf("tenant_ndtalk_%d", tenantID)); webhook != "" {
-			if err := dingtalk.New(webhook).SendText(message); err != nil {
+			if err := validateDingTalkWebhook(webhook); err != nil {
+				log.Printf("[notify] tenant %d dingtalk: invalid webhook rejected", tenantID)
+			} else if err := dingtalk.New(webhook).SendText(message); err != nil {
 				log.Printf("[notify] tenant %d dingtalk: %v", tenantID, err)
 			} else {
 				sent = true
@@ -97,7 +99,9 @@ func (s *Server) notifyGlobalSync(message string) {
 		}
 	}
 	if webhook, _ := s.store.GetConfig("dingtalk_webhook"); webhook != "" {
-		if err := dingtalk.New(webhook).SendText(message); err != nil {
+		if err := validateDingTalkWebhook(webhook); err != nil {
+			log.Printf("[notify] global dingtalk: invalid webhook rejected")
+		} else if err := dingtalk.New(webhook).SendText(message); err != nil {
 			log.Printf("[notify] global dingtalk: %v", err)
 		}
 	}

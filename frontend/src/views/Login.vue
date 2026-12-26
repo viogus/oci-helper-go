@@ -82,12 +82,12 @@ async function handleLogin() {
     if (status === 401) {
       if (!needMfa.value) {
         needMfa.value = true
-        error.value = t.value('login.mfaRequired')
+        error.value = t('login.mfaRequired')
       } else {
-        error.value = t.value('login.invalidCredentials')
+        error.value = t('login.invalidCredentials')
       }
     } else {
-      error.value = e.response?.data?.error || t.value('login.loginFailed')
+      error.value = e.response?.data?.error || t('login.loginFailed')
     }
   }
   loading.value = false

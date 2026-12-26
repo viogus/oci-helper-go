@@ -109,7 +109,7 @@ async function handleExport() {
   }
   loading.value = true
   try {
-    const r = await post('/backup', { password: exportPassword.value })
+    const r = await post('/backup', { password: exportPassword.value }, { timeout: 120000 })
     exportResult.value = r.data
     ElMessage.success('Backup exported successfully')
   } catch (e) {
@@ -149,7 +149,7 @@ async function handleRestore() {
     await post('/restore', {
       password: importPassword.value,
       data: backupData.value
-    })
+    }, { timeout: 120000 })
     ElMessage.success('Data restored successfully')
     importPassword.value = ''
     backupData.value = ''

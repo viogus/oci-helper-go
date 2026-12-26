@@ -38,6 +38,10 @@ func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
 	if req.InstancesPerTenant < 1 {
 		req.InstancesPerTenant = 1
 	}
+	if req.InstancesPerTenant > 50 {
+		jsonErr(w, "instances_per_tenant must be <= 50")
+		return
+	}
 	if req.BootVolumeSizeGB < 50 {
 		req.BootVolumeSizeGB = 50
 	}
@@ -112,8 +116,8 @@ func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 	// G13: Parse sub-paths for /api/create-tasks/{id}/{action}
-	subPath := strings.TrimPrefix(r.URL.Path, "/api/create-tasks/")
-	subPath = strings.TrimSuffix(subPath, "/")
+	subPath := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, "/"), "/api/create-tasks")
+	subPath = strings.TrimPrefix(subPath, "/")
 	if subPath != "" {
 		parts := strings.SplitN(subPath, "/", 2)
 		taskID, err := strconv.ParseInt(parts[0], 10, 64)
@@ -190,7 +194,7 @@ func (s *Server) handleCreateTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		// List all tasks (no DB-level pagination) then filter in memory
 		// so pagination total reflects actual batch_create count.
-		all, err := s.store.ListTasks()
+		all, err := s.store.ListAllTasks()
 		if err != nil {
 			s.apiErr(w, r, "list tasks: ", err)
 			return

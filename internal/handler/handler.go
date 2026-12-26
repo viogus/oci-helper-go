@@ -8,6 +8,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"log/slog"
@@ -53,9 +54,11 @@ type Server struct {
 	mux       *http.ServeMux
 	worker    *Worker
 	ratelimit *loginRateLimiter
-	startTime time.Time
-	stopping  chan struct{}
-	stopOnce  sync.Once
+	startTime  time.Time
+	stopping   chan struct{}
+	stopOnce   sync.Once
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
 
 	// bgWG tracks long-lived background goroutines so Shutdown can wait for
 	// them before the database is closed by main. The audit flusher runs in a
@@ -70,7 +73,8 @@ type Server struct {
 	// runDNSAutoSync, updateCfDNSAfterChangeIP, and handleCloudflareOCISync.
 	// Never acquire dnsSyncState.mu while holding dnsOpMu.
 	dnsOpMu        sync.Mutex
-	dnsIPOverrides map[string]dnsIPOverride // guarded by dnsOpMu
+	dnsOverridesMu sync.Mutex               // guards dnsIPOverrides independently of CF HTTP I/O
+	dnsIPOverrides map[string]dnsIPOverride // guarded by dnsOverridesMu
 	cfBaseURL      string                   // optional override for tests
 	cfZoneNamesMu  sync.RWMutex
 	cfZoneNames    map[string]string
@@ -92,6 +96,7 @@ type Server struct {
 	ipInfoCache   map[string]geoEntry
 	ipInfoMu      sync.Mutex
 	ipInfoLimiter *keyedWindowLimiter
+	mfaLimiter    *keyedWindowLimiter
 
 	// auditCh is guarded by auditMu: audit() takes the read lock and closeAudit
 	// takes the write lock, so a send can never race with close(auditCh).
@@ -108,6 +113,8 @@ type Server struct {
 	tenantInfoMu    sync.RWMutex
 
 	createTaskRunning sync.Map
+	rescueRunning     sync.Map
+	loadOCIRunning    atomic.Bool
 
 	// SSH private-key encryption key, loaded once per process and persisted
 	// to the DB config table so restarts don't orphan existing private keys.
@@ -196,6 +203,7 @@ func (s *Server) saveConversation(key string, messages []ai.ChatMessage) {
 }
 
 func New(cfg *config.Config, store *db.Store) *Server {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:                 cfg,
 		store:               store,
@@ -205,6 +213,8 @@ func New(cfg *config.Config, store *db.Store) *Server {
 		ratelimit:           newLoginRateLimiter(),
 		startTime:           time.Now(),
 		stopping:            make(chan struct{}),
+		stopCtx:             stopCtx,
+		stopCancel:          stopCancel,
 		dnsAutoSyncTrigger:  make(chan struct{}, 1),
 		dnsSyncState:        dnsAutoSyncState{},
 		dnsIPOverrides:      make(map[string]dnsIPOverride),
@@ -214,12 +224,20 @@ func New(cfg *config.Config, store *db.Store) *Server {
 		geoLimiter:          newWindowLimiter(40, time.Minute),
 		ipInfoCache:         make(map[string]geoEntry),
 		ipInfoLimiter:       newKeyedWindowLimiter(20, time.Minute),
+		mfaLimiter:          newKeyedWindowLimiter(5, 5*time.Minute),
 		notifyCh:            make(chan notifyJob, 128),
 		tenantInfoCache:     make(map[int64]tenantInfoCacheEntry),
 	}
 	s.auditCh = make(chan *db.AuditLog, 1000)
 	s.auditDone = make(chan struct{})
 	trustedProxyNets = buildTrustedProxies(cfg.TrustedProxies)
+	s.auth.SetTrustedProxyFunc(func(r *http.Request) bool { return isTrustedProxy(r.RemoteAddr) })
+	s.auth.SetPersistence(
+		s.store.RevokeSession,
+		s.store.IsSessionRevoked,
+		s.store.PruneRevokedSessions,
+		s.validateSession,
+	)
 	// Install the at-rest secret key so sensitive columns (e.g. create-task
 	// root passwords) are encrypted before any handler or worker touches them.
 	if key, err := s.getSSHEncryptionKey(); err == nil {
@@ -260,12 +278,70 @@ func (s *Server) refreshMFACache() {
 	s.mfaCacheMu.Unlock()
 }
 
+// validateSession enforces global and per-user session revocation cutoffs
+// (persisted in SQLite config so revocations survive restarts), fails closed on
+// DB/parse errors, rejects deleted "db" users, and rejects sessions whose DB
+// user role changed.
+func (s *Server) validateSession(sess *auth.Session) bool {
+	if sess == nil {
+		return false
+	}
+	iat := sess.CreatedAt.UnixNano()
+	raw, err := s.store.GetConfig("global_session_min_iat")
+	if err != nil {
+		log.Printf("[auth] validateSession global_session_min_iat error: %v", err)
+		return false
+	}
+	if raw != "" {
+		minIAT, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil || iat < minIAT {
+			return false
+		}
+	}
+	if sess.User != "" {
+		uRaw, uErr := s.store.GetConfig("user_session_min_iat_" + sess.User)
+		if uErr != nil {
+			log.Printf("[auth] validateSession user_session_min_iat error: %v", uErr)
+			return false
+		}
+		if uRaw != "" {
+			minIAT, parseErr := strconv.ParseInt(uRaw, 10, 64)
+			if parseErr != nil || iat < minIAT {
+				return false
+			}
+		}
+		if sess.User != s.cfg.Username {
+			u, err := s.store.GetUserByUsername(sess.User)
+			if err != nil {
+				log.Printf("[auth] validateSession GetUserByUsername error: %v", err)
+				return false
+			}
+			if sess.Source == "db" && u == nil {
+				return false
+			}
+			if u != nil {
+				role := "user"
+				if u.Role == "admin" {
+					role = "admin"
+				}
+				if sess.Role != role {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 // Shutdown gracefully stops background workers. It is safe to call more than
 // once. HTTP handlers should already be drained (srv.Shutdown) before this is
 // called so no in-flight request is still using the store.
 func (s *Server) Shutdown() {
 	s.stopOnce.Do(func() {
 		close(s.stopping)
+		if s.stopCancel != nil {
+			s.stopCancel()
+		}
 
 		// Signal HTTP-independent workers first so they stop writing to the DB.
 		s.worker.Shutdown()
@@ -333,6 +409,12 @@ func clientForTenant(t *db.Tenant, keysDir, proxyURL string) (*ociclient.Client,
 		}
 		if _, err := os.Stat(keyPath); err != nil {
 			return nil, fmt.Errorf("key file not found: %s", keyPath)
+		}
+		if evalDir, err := filepath.EvalSymlinks(cleanDir); err == nil {
+			evalKey, kErr := filepath.EvalSymlinks(cleanKey)
+			if kErr != nil || !strings.HasPrefix(evalKey, evalDir+string(os.PathSeparator)) {
+				return nil, fmt.Errorf("key file path escapes keys directory: %s", t.KeyFile)
+			}
 		}
 	}
 
@@ -429,8 +511,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/instances", s.withAuth(s.handleInstances))
 	s.mux.HandleFunc("/api/instances/map", s.withAuth(s.handleInstanceMap))
 	s.mux.HandleFunc("/api/tasks", s.withAuth(s.handleTasks))
-	s.mux.HandleFunc("/api/audit", s.withAuth(s.handleAudit))
-	s.mux.HandleFunc("/api/ai/chat", s.withAuth(s.handleAIChat))
+	s.mux.HandleFunc("/api/audit", s.withAdmin(s.handleAudit))
+	s.mux.HandleFunc("/api/ai/chat", s.withAdmin(s.handleAIChat))
 	s.mux.HandleFunc("/api/telegram/webhook", s.handleTelegramWebhook)
 	s.mux.HandleFunc("/api/backup", s.withAdmin(s.handleBackup))
 	s.mux.HandleFunc("/api/restore", s.withAdmin(s.handleRestore))
@@ -440,19 +522,19 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/vcns", s.withAuth(s.handleListVCNs))
 	s.mux.HandleFunc("/api/subnets", s.withAuth(s.handleListSubnets))
 	s.mux.HandleFunc("/api/availability-domains", s.withAuth(s.handleListADs))
-	s.mux.HandleFunc("/api/instances/batch-start", s.withAuth(s.handleBatchStart))
+	s.mux.HandleFunc("/api/instances/batch-start", s.withAdmin(s.handleBatchStart))
 	s.mux.HandleFunc("/api/metrics", s.withAuth(s.handleMetrics))
 	s.mux.HandleFunc("/api/boot-volumes", s.withAuth(s.handleBootVolumes))
 	s.mux.HandleFunc("/api/keys", s.withAdmin(s.handleKeys))
-	s.mux.HandleFunc("/api/dingtalk/notify", s.withAuth(s.handleDingTalkNotify))
-	s.mux.HandleFunc("/api/dingtalk/test", s.withAuth(s.handleDingTalkTest))
-	s.mux.HandleFunc("/api/update/check", s.withAuth(s.handleUpdateCheck))
+	s.mux.HandleFunc("/api/dingtalk/notify", s.withAdmin(s.handleDingTalkNotify))
+	s.mux.HandleFunc("/api/dingtalk/test", s.withAdmin(s.handleDingTalkTest))
+	s.mux.HandleFunc("/api/update/check", s.withAdmin(s.handleUpdateCheck))
 	s.mux.HandleFunc("/api/update/now", s.withAdmin(s.handleUpdateNow))
 	s.mux.HandleFunc("/api/admin/blacklist", s.withAdmin(s.handleAdminBlacklistList))
 	s.mux.HandleFunc("/api/admin/blacklist/clear", s.withAdmin(s.handleAdminBlacklistClear))
 	s.mux.HandleFunc("/api/admin/hostkeys", s.withAdmin(s.handleHostKeys))
 	s.mux.HandleFunc("/api/admin/hostkeys/reset", s.withAdmin(s.handleHostKeysReset))
-	s.mux.HandleFunc("/api/notify/test", s.withAuth(s.handleNotifyTest))
+	s.mux.HandleFunc("/api/notify/test", s.withAdmin(s.handleNotifyTest))
 	// Stock alerts
 	s.mux.HandleFunc("/api/stock-alerts", s.withAuth(s.handleStockAlerts))
 	// SSH keys
@@ -460,44 +542,44 @@ func (s *Server) routes() {
 	// Users
 	s.mux.HandleFunc("/api/users", s.withAuth(s.handleUsers))
 	// Instance VNC & config
-	s.mux.HandleFunc("/api/instances/vnc", s.withAuth(s.withLong(s.handleStartVNC)))
-	s.mux.HandleFunc("/api/instances/vnc/stop", s.withAuth(s.handleStopVNC))
-	s.mux.HandleFunc("/api/instances/vnc/wait", s.withAuth(s.withLong(s.handleConsoleWait)))
-	s.mux.HandleFunc("/api/instances/vnc/proxy", s.withAuth(s.handleVNCProxy))
+	s.mux.HandleFunc("/api/instances/vnc", s.withAdmin(s.withLong(s.handleStartVNC)))
+	s.mux.HandleFunc("/api/instances/vnc/stop", s.withAdmin(s.handleStopVNC))
+	s.mux.HandleFunc("/api/instances/vnc/wait", s.withAdmin(s.withLong(s.handleConsoleWait)))
+	s.mux.HandleFunc("/api/instances/vnc/proxy", s.withAdmin(s.withLong(s.handleVNCProxy)))
 	s.mux.HandleFunc("/api/instances/config-info", s.withAuth(s.handleInstanceConfigInfo))
-	s.mux.HandleFunc("/api/shell/ws", s.withAuth(s.handleShellWS))
+	s.mux.HandleFunc("/api/shell/ws", s.withAdmin(s.handleShellWS))
 	s.mux.HandleFunc("/api/cost/analysis", s.withAuth(s.withLong(s.handleCostAnalysis)))
 	s.mux.HandleFunc("/api/cost", s.withAuth(s.withLong(s.handleCost)))
 
 	// NEW exact-path routes
 	// instance mutations
-	s.mux.HandleFunc("/api/instances/change-shape", s.withAuth(s.handleChangeShape))
-	s.mux.HandleFunc("/api/instances/change-boot-volume", s.withAuth(s.withLong(s.handleChangeBootVolume)))
-	s.mux.HandleFunc("/api/instances/attach-ipv6", s.withAuth(s.handleAttachIPv6))
-	s.mux.HandleFunc("/api/instances/disable-ipv6", s.withAuth(s.handleDisableIPv6))
+	s.mux.HandleFunc("/api/instances/change-shape", s.withAdmin(s.handleChangeShape))
+	s.mux.HandleFunc("/api/instances/change-boot-volume", s.withAdmin(s.withLong(s.handleChangeBootVolume)))
+	s.mux.HandleFunc("/api/instances/attach-ipv6", s.withAdmin(s.handleAttachIPv6))
+	s.mux.HandleFunc("/api/instances/disable-ipv6", s.withAdmin(s.handleDisableIPv6))
 	s.mux.HandleFunc("/api/instances/network-status", s.withAuth(s.handleNetworkStatus))
-	s.mux.HandleFunc("/api/instances/update-name", s.withAuth(s.handleUpdateInstanceName))
-	s.mux.HandleFunc("/api/instances/change-ip", s.withAuth(s.withLong(s.handleChangeIP)))
-	s.mux.HandleFunc("/api/instances/check-alive", s.withAuth(s.handleCheckAlive))
-	s.mux.HandleFunc("/api/instances/one-click-500m", s.withAuth(s.withLong(s.handleOneClick500M)))
-	s.mux.HandleFunc("/api/instances/one-click-close-500m", s.withAuth(s.withLong(s.handleOneClickClose500M)))
-	s.mux.HandleFunc("/api/instances/shrink-disk", s.withAuth(s.withLong(s.handleShrinkDisk)))
-	s.mux.HandleFunc("/api/instances/auto-rescue", s.withAuth(s.withLong(s.handleAutoRescue)))
-	s.mux.HandleFunc("/api/instances/update-shape", s.withAuth(s.handleUpdateShape))
+	s.mux.HandleFunc("/api/instances/update-name", s.withAdmin(s.handleUpdateInstanceName))
+	s.mux.HandleFunc("/api/instances/change-ip", s.withAdmin(s.withLong(s.handleChangeIP)))
+	s.mux.HandleFunc("/api/instances/check-alive", s.withAdmin(s.handleCheckAlive))
+	s.mux.HandleFunc("/api/instances/one-click-500m", s.withAdmin(s.withLong(s.handleOneClick500M)))
+	s.mux.HandleFunc("/api/instances/one-click-close-500m", s.withAdmin(s.withLong(s.handleOneClickClose500M)))
+	s.mux.HandleFunc("/api/instances/shrink-disk", s.withAdmin(s.withLong(s.handleShrinkDisk)))
+	s.mux.HandleFunc("/api/instances/auto-rescue", s.withAdmin(s.withLong(s.handleAutoRescue)))
+	s.mux.HandleFunc("/api/instances/update-shape", s.withAdmin(s.handleUpdateShape))
 	// G6: config-update
-	s.mux.HandleFunc("/api/instances/config-update", s.withAuth(s.withLong(s.handleInstanceConfigUpdate)))
+	s.mux.HandleFunc("/api/instances/config-update", s.withAdmin(s.withLong(s.handleInstanceConfigUpdate)))
 	// G10: batch check alive
-	s.mux.HandleFunc("/api/instances/check-alive-batch", s.withAuth(s.withLong(s.handleCheckAliveBatch)))
+	s.mux.HandleFunc("/api/instances/check-alive-batch", s.withAdmin(s.withLong(s.handleCheckAliveBatch)))
 	// G16: netboot rescue
-	s.mux.HandleFunc("/api/instances/netboot-rescue/stop", s.withAuth(s.withLong(s.handleNetbootRescueStop)))
-	s.mux.HandleFunc("/api/instances/netboot-rescue", s.withAuth(s.withLong(s.handleNetbootRescue)))
+	s.mux.HandleFunc("/api/instances/netboot-rescue/stop", s.withAdmin(s.withLong(s.handleNetbootRescueStop)))
+	s.mux.HandleFunc("/api/instances/netboot-rescue", s.withAdmin(s.withLong(s.handleNetbootRescue)))
 
 	// dashboard glance
 	s.mux.HandleFunc("/api/glance", s.withAuth(s.handleGlance))
 
-	s.mux.HandleFunc("/api/security-rules", s.withAuth(s.handleSecurityRules))
+	s.mux.HandleFunc("/api/security-rules", s.withAdmin(s.handleSecurityRules))
 	// G7: security rule batch release
-	s.mux.HandleFunc("/api/security-rules/release", s.withAuth(s.handleSecurityRuleRelease))
+	s.mux.HandleFunc("/api/security-rules/release", s.withAdmin(s.handleSecurityRuleRelease))
 
 	// traffic & monitoring
 	s.mux.HandleFunc("/api/traffic/getCondition", s.withAuth(s.withLong(s.handleTrafficCondition)))
@@ -506,27 +588,28 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/traffic", s.withAuth(s.withLong(s.handleTraffic)))
 	s.mux.HandleFunc("/api/limits/services", s.withAuth(s.handleLimitsServices))
 	s.mux.HandleFunc("/api/limits", s.withAuth(s.handleLimits))
-	s.mux.HandleFunc("/api/logs", s.withAuth(s.handleLogs))
-	s.mux.HandleFunc("/api/logs/ws", s.withAuth(s.handleLogWS))
+	s.mux.HandleFunc("/api/logs", s.withAdmin(s.handleLogs))
+	s.mux.HandleFunc("/api/logs/ws", s.withAdmin(s.handleLogWS))
 	s.mux.HandleFunc("/api/system/metrics", s.withAuth(s.handleSystemMetrics))
 
 	// batch create tasks
-	s.mux.HandleFunc("/api/instances/batch-create", s.withAuth(s.handleBatchCreate))
+	s.mux.HandleFunc("/api/instances/batch-create", s.withAdmin(s.handleBatchCreate))
 	s.mux.HandleFunc("/api/instance-plans", s.withAuth(s.handleInstancePlans))
 	s.mux.HandleFunc("/api/ip-data", s.withAuth(s.handleIpData))
-	s.mux.HandleFunc("/api/defense/enable", s.withAuth(s.handleDefenseEnable))
-	s.mux.HandleFunc("/api/defense/disable", s.withAuth(s.handleDefenseDisable))
+	s.mux.HandleFunc("/api/defense/status", s.withAuth(s.handleDefenseStatus))
+	s.mux.HandleFunc("/api/defense/enable", s.withAdmin(s.handleDefenseEnable))
+	s.mux.HandleFunc("/api/defense/disable", s.withAdmin(s.handleDefenseDisable))
 	s.mux.HandleFunc("/api/ip-blacklist", s.withAuth(s.handleIPBlacklist))
-	s.mux.HandleFunc("/api/create-tasks", s.withAuth(s.withLong(s.handleCreateTasks)))
-	s.mux.HandleFunc("/api/create-tasks/", s.withAuth(s.withLong(s.handleCreateTasks)))
+	s.mux.HandleFunc("/api/create-tasks", s.withAdmin(s.withLong(s.handleCreateTasks)))
+	s.mux.HandleFunc("/api/create-tasks/", s.withAdmin(s.withLong(s.handleCreateTasks)))
 
 	// Recurring instance-creation schedules (Java oci_create_task parity).
-	s.mux.HandleFunc("/api/create-tasks/recurring", s.withAuth(s.handleRecurringTasks))
-	s.mux.HandleFunc("/api/create-tasks/recurring/", s.withAuth(s.handleRecurringTaskByID))
+	s.mux.HandleFunc("/api/create-tasks/recurring", s.withAdmin(s.handleRecurringTasks))
+	s.mux.HandleFunc("/api/create-tasks/recurring/", s.withAdmin(s.handleRecurringTaskByID))
 
 	// in-memory tasks
-	s.mux.HandleFunc("/api/mem-tasks/change-ip", s.withAuth(s.handleMemTasksChangeIP))
-	s.mux.HandleFunc("/api/mem-tasks/update-cfg", s.withAuth(s.handleMemTasksUpdateCfg))
+	s.mux.HandleFunc("/api/mem-tasks/change-ip", s.withAdmin(s.handleMemTasksChangeIP))
+	s.mux.HandleFunc("/api/mem-tasks/update-cfg", s.withAdmin(s.handleMemTasksUpdateCfg))
 
 	// ip-info
 	// ip-info is a public page (frontend route meta: guest) — no session required.
@@ -539,38 +622,38 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/tenants/refresh-plan-type/batch", s.withAdmin(s.withLong(s.handleRefreshPlanTypeBatch)))
 
 	// G11: captcha send
-	s.mux.HandleFunc("/api/captcha/send", s.withAuth(s.handleCaptchaSend))
+	s.mux.HandleFunc("/api/captcha/send", s.withAdmin(s.handleCaptchaSend))
 
 	// API credential aliveness check (Java /api/oci/checkAlive parity).
-	s.mux.HandleFunc("/api/tenants/check-alive", s.withAuth(s.handleTenantAliveCheck))
+	s.mux.HandleFunc("/api/tenants/check-alive", s.withAdmin(s.handleTenantAliveCheck))
 
 	// Root password tag update.
-	s.mux.HandleFunc("/api/instances/update-password", s.withAuth(s.handleUpdateRootPassword))
+	s.mux.HandleFunc("/api/instances/update-password", s.withAdmin(s.handleUpdateRootPassword))
 
 	// G14: AI chat cache clear (BEFORE wildcards)
-	s.mux.HandleFunc("/api/ai/chat/cache", s.withAuth(s.handleAIChatCacheClear))
+	s.mux.HandleFunc("/api/ai/chat/cache", s.withAdmin(s.handleAIChatCacheClear))
 
 	// Wildcard routes (must come after exact paths)
 	s.mux.HandleFunc("/api/tenants/", s.withAuth(s.handleTenantByID))
 	s.mux.HandleFunc("/api/instances/", s.withAuth(s.handleInstanceAction))
-	s.mux.HandleFunc("/api/shell/", s.withAuth(s.handleShell))
-	s.mux.HandleFunc("/api/cloudflare/auto-sync/status", s.withAuth(s.handleCloudflareAutoSyncStatus))
+	s.mux.HandleFunc("/api/shell/", s.withAdmin(s.handleShell))
+	s.mux.HandleFunc("/api/cloudflare/auto-sync/status", s.withAdmin(s.handleCloudflareAutoSyncStatus))
 	s.mux.HandleFunc("/api/cloudflare/auto-sync/trigger", s.withAdmin(s.handleCloudflareAutoSyncTrigger))
-	s.mux.HandleFunc("/api/cloudflare/bindings", s.withAuth(s.handleDNSBindings))
-	s.mux.HandleFunc("/api/cloudflare/bindings/", s.withAuth(s.handleDNSBindingByID))
-	s.mux.HandleFunc("/api/cloudflare/", s.withAuth(s.handleCloudflare))
-	s.mux.HandleFunc("/api/cloudflare/cfgs", s.withAuth(s.handleCloudflareCfgs))
-	s.mux.HandleFunc("/api/cloudflare/cfgs/", s.withAuth(s.handleCloudflareCfgByID))
+	s.mux.HandleFunc("/api/cloudflare/bindings", s.withAdmin(s.handleDNSBindings))
+	s.mux.HandleFunc("/api/cloudflare/bindings/", s.withAdmin(s.handleDNSBindingByID))
+	s.mux.HandleFunc("/api/cloudflare/", s.withAdmin(s.handleCloudflare))
+	s.mux.HandleFunc("/api/cloudflare/cfgs", s.withAdmin(s.handleCloudflareCfgs))
+	s.mux.HandleFunc("/api/cloudflare/cfgs/", s.withAdmin(s.handleCloudflareCfgByID))
 	s.mux.HandleFunc("/api/cloudflare/oci-sync", s.withAdmin(s.withLong(s.handleCloudflareOCISync)))
-	s.mux.HandleFunc("/api/public-ips/", s.withAuth(s.handlePublicIPByID))
+	s.mux.HandleFunc("/api/public-ips/", s.withAdmin(s.handlePublicIPByID))
 	s.mux.HandleFunc("/api/boot-volumes/", s.withAuth(s.handleBootVolumeByID))
 	s.mux.HandleFunc("/api/keys/", s.withAdmin(s.handleKeyByID))
-	s.mux.HandleFunc("/api/vcns/", s.withAuth(s.handleVCNByID))
+	s.mux.HandleFunc("/api/vcns/", s.withAdmin(s.handleVCNByID))
 	s.mux.HandleFunc("/api/ssh/keys/", s.withAdmin(s.handleSSHKeyByID))
 	s.mux.HandleFunc("/api/instance-plans/", s.withAuth(s.handleInstancePlanByID))
 	s.mux.HandleFunc("/api/ip-data/", s.withAuth(s.handleIpDataByID))
 	s.mux.HandleFunc("/api/users/", s.withAuth(s.handleUserByID))
-	s.mux.HandleFunc("/api/sync/", s.withAuth(s.withLong(s.handleSync)))
+	s.mux.HandleFunc("/api/sync/", s.withAdmin(s.withLong(s.handleSync)))
 	s.mux.HandleFunc("/api/stock-alerts/", s.withAuth(s.handleStockAlertByID))
 
 	// Static files (frontend) with SPA fallback.
@@ -599,7 +682,7 @@ func (s *Server) routes() {
 		// explicitly: a leading-wildcard host-source is not guaranteed to
 		// cover the apex domain. Re-adding a provider in Home.vue requires
 		// adding its host here too.
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://tile.openstreetmap.de https://*.is.autonavi.com https://server.arcgisonline.com; connect-src 'self' ws: wss:; font-src 'self' data:; frame-src 'self'; object-src 'none'; base-uri 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://tile.openstreetmap.de https://*.is.autonavi.com https://server.arcgisonline.com; connect-src 'self' ws: wss:; font-src 'self' data:; frame-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
 		// Cache strategy: index.html must be revalidated every time — an old
 		// cached shell references hashed assets that a new deployment has
 		// removed, which makes the SPA render blank after an upgrade.
@@ -625,9 +708,9 @@ func (s *Server) routes() {
 	})
 }
 
-// Handler returns the root HTTP handler. It wraps the mux with a panic
-// recovery layer so a handler panic yields a clean 500 and a logged stack
-// instead of an abruptly closed connection (which is net/http's default).
+// Handler returns the root HTTP handler. It wraps the mux with baseline
+// security headers, request body size limits, and a panic recovery layer so
+// unauthenticated routes and SPA responses are protected too.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -637,6 +720,20 @@ func (s *Server) Handler() http.Handler {
 				http.Error(w, "internal server error", http.StatusInternalServerError)
 			}
 		}()
+		maxBody := int64(10 << 20)
+		if r.URL.Path == "/api/restore" {
+			maxBody = 25 << 20
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if s.cfg.SecureCookies {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		s.mux.ServeHTTP(w, r)
 	})
 }
@@ -727,17 +824,8 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			)
 		}()
 
-		// Limit request body to 10 MB to prevent memory exhaustion.
-		r.Body = http.MaxBytesReader(sw, r.Body, 10<<20)
-		// Set baseline security headers.
-		sw.Header().Set("X-Content-Type-Options", "nosniff")
-		sw.Header().Set("X-Frame-Options", "DENY")
-		sw.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		sw.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		// API responses must not be cached.
 		sw.Header().Set("Cache-Control", "no-store")
-		if s.cfg.SecureCookies {
-			sw.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-		}
 
 		sess := s.auth.GetSession(r)
 		if sess == nil {
@@ -823,7 +911,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			dbUser = u
 		}
 	}
-	configuredAdmin := basicOK && basicUser == s.cfg.Username && s.auth.ValidatePassword(basicPass)
+	adminUserMatch := basicOK && subtle.ConstantTimeCompare([]byte(basicUser), []byte(s.cfg.Username)) == 1
+	// Always execute bcrypt for the configured admin hash so username validity
+	// cannot be inferred from response timing.
+	adminPassMatch := basicOK && s.auth.ValidatePassword(basicPass)
+	configuredAdmin := adminUserMatch && adminPassMatch
 	dbAuth := !configuredAdmin && basicOK && dbUser != nil &&
 		auth.ValidatePasswordHash(dbUser.PasswordHash, basicPass)
 	if !configuredAdmin && !dbAuth {
@@ -872,12 +964,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// This prevents the browser from receiving a cookie that is immediately
 	// invalidated, which can cause order-dependent behavior.
 	role := "user"
+	source := "db"
 	if configuredAdmin {
 		role = "admin"
+		source = "env"
 	} else if dbUser != nil && (dbUser.Role == "admin" || dbUser.Role == "user") {
 		role = dbUser.Role
 	}
-	s.auth.SetLoginCookie(w, r, basicUser, role)
+	s.auth.SetLoginCookieWithSource(w, r, basicUser, role, source)
 	s.ratelimit.reset(ip)
 	jsonOK(w, map[string]string{"status": "ok", "role": role})
 }
@@ -907,7 +1001,7 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    state,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   s.cfg.SecureCookies && (r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"),
+		Secure:   s.cfg.SecureCookies && (r.TLS != nil || (isTrustedProxy(r.RemoteAddr) && r.Header.Get("X-Forwarded-Proto") == "https")),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   600,
 	})
@@ -922,18 +1016,38 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if !s.cfg.GoogleOAuth.Enabled {
 		jsonErr(w, "Google OAuth not configured")
+		return
+	}
+	ip := extractIP(r)
+	if blocked, _ := s.store.IsIPBlacklisted(ip); blocked || s.ratelimit.isBlocked(ip) {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 
 	// verify state using timing-safe comparison
 	cookie, err := r.Cookie("oauth_state")
 	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(r.URL.Query().Get("state"))) != 1 {
+		if !s.ratelimit.allow(ip) {
+			_ = s.store.AddLoginBlacklist(ip, "repeated oauth failures")
+		}
 		jsonErr(w, "invalid state")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "oauth_state", Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "oauth_state",
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.cfg.SecureCookies && (r.TLS != nil || (isTrustedProxy(r.RemoteAddr) && r.Header.Get("X-Forwarded-Proto") == "https")),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
 
 	code := r.URL.Query().Get("code")
 	if code == "" {
@@ -960,7 +1074,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	var tokenResp struct {
 		AccessToken string `json:"access_token"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tokenResp); err != nil {
 		s.clientSafeErrReq(w, r, "OAuth token decode failed", err)
 		return
 	}
@@ -984,10 +1098,16 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	defer userResp.Body.Close()
 
 	var userInfo struct {
-		Email string `json:"email"`
+		Email         string `json:"email"`
+		VerifiedEmail bool   `json:"verified_email"`
 	}
-	if err := json.NewDecoder(userResp.Body).Decode(&userInfo); err != nil {
+	if err := json.NewDecoder(io.LimitReader(userResp.Body, 1<<20)).Decode(&userInfo); err != nil {
 		s.clientSafeErrReq(w, r, "OAuth userinfo decode failed", err)
+		return
+	}
+	if !userInfo.VerifiedEmail {
+		s.audit(0, "oauth:denied", "unverified email: "+userInfo.Email, r)
+		http.Error(w, "Forbidden: email not verified", http.StatusForbidden)
 		return
 	}
 
@@ -1006,21 +1126,20 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	role := "user"
 	var oauthUser *db.User
 	if u, err := s.store.GetUserByUsername(userInfo.Email); err == nil && u != nil {
-		role = u.Role
+		if u.Role == "admin" || u.Role == "user" {
+			role = u.Role
+		}
 		oauthUser = u
 	}
-	// Enforce MFA for OAuth login.
-	// Prefer the X-TOTP header so the code is not placed in the URL (and thus
-	// in proxy access logs / Referer headers); the query param is kept as a
-	// fallback for the browser redirect flow.
+	// Enforce MFA for OAuth login using the X-TOTP header only (never query
+	// strings, which leak into proxy logs and Referer headers).
 	totp := r.Header.Get("X-TOTP")
-	if totp == "" {
-		totp = r.URL.Query().Get("totp")
-	}
 	// Per-user MFA takes precedence over global MFA.
 	if oauthUser != nil && oauthUser.MFAEnabled {
-		// Per-user MFA is enabled — require TOTP
 		if totp == "" || !s.auth.ValidateTOTP("user:"+oauthUser.Username, oauthUser.MFASecret, totp) {
+			if !s.ratelimit.allow(ip) {
+				_ = s.store.AddLoginBlacklist(ip, "repeated oauth mfa failures")
+			}
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -1032,21 +1151,20 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		s.mfaCacheMu.RUnlock()
 		if mfaEnabled {
 			if mfaSecret == "" || !s.auth.ValidateTOTP("global", mfaSecret, totp) {
+				if !s.ratelimit.allow(ip) {
+					_ = s.store.AddLoginBlacklist(ip, "repeated oauth mfa failures")
+				}
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
 		}
 	}
-	signedValue := s.auth.CreateSession(userInfo.Email, role)
-	http.SetCookie(w, &http.Cookie{
-		Name:     "oci_helper_session",
-		Value:    signedValue,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   s.cfg.SecureCookies && (r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"),
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   86400,
-	})
+	source := "oauth"
+	if oauthUser != nil {
+		source = "db"
+	}
+	s.auth.SetLoginCookieWithSource(w, r, userInfo.Email, role, source)
+	s.ratelimit.reset(ip)
 	s.audit(0, "oauth:google", userInfo.Email, r)
 	http.Redirect(w, r, "/", http.StatusFound)
 }
@@ -1088,9 +1206,68 @@ func oauthEmailAllowed(allowlist, email string) bool {
 	return false
 }
 
+// configWritableKeys strictly allowlists the keys that POST /api/config may
+// write. Security-critical keys (mfa_enabled, mfa_secret,
+// ssh_key_encryption_key, session cutoff keys, internal tenant_* / defense_*
+// keys) must go through dedicated validated endpoints.
+var configWritableKeys = map[string]bool{
+	"telegram_token":                       true,
+	"telegram_chat_id":                     true,
+	"telegram_webhook_secret":              true,
+	"dingtalk_webhook":                     true,
+	"google_client_id":                     true,
+	"google_client_secret":                 true,
+	"google_allowed_emails":                true,
+	"cloudflare_token":                     true,
+	"siliconflow_key":                      true,
+	"siliconflow_model":                    true,
+	"ai_search_enabled":                    true,
+	"daily_broadcast_enabled":              true,
+	"daily_broadcast_cron":                 true,
+	"version_update_notifications_enabled": true,
+	"update_repo":                          true,
+	"panel_url":                            true,
+	"traffic_quota_gb":                     true,
+	"dns_auto_sync_enabled":                true,
+	"dns_auto_sync_zone_id":                true,
+	"dns_auto_sync_domain":                 true,
+	"dns_auto_sync_cfg_id":                 true,
+}
+
+func validateDingTalkWebhook(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return fmt.Errorf("dingtalk_webhook must be an https://oapi.dingtalk.com URL")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "oapi.dingtalk.com" {
+		return fmt.Errorf("dingtalk_webhook host must be oapi.dingtalk.com")
+	}
+	if p := u.Port(); p != "" && p != "443" {
+		return fmt.Errorf("dingtalk_webhook port must be 443")
+	}
+	return nil
+}
+
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		sess := s.auth.GetSession(r)
+		user := s.cfg.Username
+		role := "user"
+		if sess != nil {
+			user = sess.User
+			role = sess.Role
+		}
+		out := map[string]string{"username": user, "role": role, "version": version}
+		if role != "admin" {
+			for _, k := range []string{"mfa_enabled", "panel_url", "traffic_quota_gb"} {
+				v, _ := s.store.GetConfig(k)
+				out[k] = v
+			}
+			jsonOK(w, out)
+			return
+		}
 		// Return all config keys the frontend Settings page expects.
 		// Sensitive keys are masked — only first 2 + last 2 chars shown.
 		keys := []string{
@@ -1100,13 +1277,11 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"ai_search_enabled", "telegram_chat_id", "telegram_webhook_secret",
 			"daily_broadcast_enabled", "daily_broadcast_cron",
 			"version_update_notifications_enabled", "update_repo", "panel_url",
-			"traffic_quota_gb",
+			"traffic_quota_gb", "defense_enabled", "defense_vcn",
 		}
-		secretKeys := configSecretKeys
-		out := map[string]string{"username": s.cfg.Username}
 		for _, k := range keys {
 			v, _ := s.store.GetConfig(k)
-			if secretKeys[k] {
+			if configSecretKeys[k] {
 				out[k] = maskSecret(v)
 			} else {
 				out[k] = v
@@ -1129,6 +1304,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, "key required")
 			return
 		}
+		if !configWritableKeys[req.Key] {
+			jsonErrStatus(w, "config key is not writable via /api/config", http.StatusBadRequest)
+			return
+		}
 		// A value containing the mask marker is a redacted round-trip from the
 		// Settings UI, not a real update — treat it as unchanged so clicking
 		// "Save" cannot overwrite the stored secret with "ab***yz".
@@ -1136,26 +1315,24 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			jsonOK(w, map[string]string{"status": "ok", "unchanged": "true"})
 			return
 		}
-		// Refuse configurations that would lock every login out: MFA enabled
-		// without a secret, or clearing the secret while MFA is enabled.
-		if req.Key == "mfa_enabled" && req.Value == "true" {
-			if secret, _ := s.store.GetConfig("mfa_secret"); secret == "" {
-				jsonErr(w, "mfa_secret not set; call /api/mfa/setup first")
+		if req.Key == "dingtalk_webhook" && strings.TrimSpace(req.Value) != "" {
+			req.Value = strings.TrimSpace(req.Value)
+			if err := validateDingTalkWebhook(req.Value); err != nil {
+				jsonErr(w, err.Error())
 				return
 			}
 		}
-		if req.Key == "mfa_secret" && strings.TrimSpace(req.Value) == "" {
-			if enabled, _ := s.store.GetConfig("mfa_enabled"); enabled == "true" {
-				jsonErr(w, "disable MFA before clearing mfa_secret")
-				return
-			}
+		if req.Key == "dns_auto_sync_zone_id" && strings.TrimSpace(req.Value) != "" && !validZoneID(strings.TrimSpace(req.Value)) {
+			jsonErr(w, "invalid zone id")
+			return
+		}
+		if req.Key == "dns_auto_sync_domain" && strings.TrimSpace(req.Value) != "" && !validDNSName(strings.TrimSpace(req.Value)) {
+			jsonErr(w, "invalid dns domain")
+			return
 		}
 		if err := s.store.SetConfig(req.Key, req.Value); err != nil {
 			s.apiErr(w, r, "set config: ", err)
 			return
-		}
-		if req.Key == "mfa_enabled" || req.Key == "mfa_secret" {
-			s.refreshMFACache()
 		}
 		s.audit(0, "config:set", req.Key, r)
 		jsonOK(w, map[string]string{"status": "ok"})
@@ -1186,9 +1363,27 @@ func (s *Server) handleMFASetup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.mfaCacheMu.RLock()
+	enabled := s.mfaCache.enabled
+	curSecret := s.mfaCache.secret
+	s.mfaCacheMu.RUnlock()
+	if enabled && curSecret != "" {
+		if !s.mfaLimiter.allow(extractIP(r) + "|global") {
+			jsonErrStatus(w, "too many MFA attempts, try again later", http.StatusTooManyRequests)
+			return
+		}
+		var req struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !s.auth.ValidateTOTP("global", curSecret, req.Code) {
+			jsonErr(w, "valid current TOTP code required to reset MFA")
+			return
+		}
+	}
 	secret := auth.GenerateMFA()
-	s.setConfig("mfa_secret", secret)
 	s.setConfig("mfa_enabled", "false")
+	s.setConfig("mfa_secret", secret)
 	uri := auth.TOTPURI(secret, s.cfg.Username, "oci-helper")
 	s.audit(0, "mfa:setup", "generated new secret", r)
 	jsonOK(w, map[string]string{"secret": secret, "uri": uri})
@@ -1197,6 +1392,10 @@ func (s *Server) handleMFASetup(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.mfaLimiter.allow(extractIP(r) + "|global") {
+		jsonErrStatus(w, "too many MFA attempts, try again later", http.StatusTooManyRequests)
 		return
 	}
 	var req struct {
@@ -1227,6 +1426,10 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.mfaLimiter.allow(extractIP(r) + "|global") {
+		jsonErrStatus(w, "too many MFA attempts, try again later", http.StatusTooManyRequests)
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -1251,31 +1454,36 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 // --- metrics ---
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	client, _, ok := s.ociClientFromQuery(w, r)
-	if !ok {
-		return
-	}
+	tenantID, _ := strconv.ParseInt(r.URL.Query().Get("tenant_id"), 10, 64)
 	instanceID := r.URL.Query().Get("instance_id")
 	if instanceID == "" {
 		jsonErr(w, "instance_id required")
 		return
 	}
-
-	// Look up instance region from DB and set it on the client.
-	if instDB, err := s.store.GetInstanceByID(instanceID); err == nil && instDB != nil && instDB.Region != "" {
+	compID := compositeInstanceID(tenantID, instanceID)
+	instDB, err := s.store.GetInstanceByID(compID)
+	if err == nil && instDB != nil && instDB.TenantID != 0 && instDB.TenantID != tenantID {
+		jsonErr(w, "instance does not belong to the selected tenant")
+		return
+	}
+	client, _, ok := s.ociClientFromQuery(w, r)
+	if !ok {
+		return
+	}
+	if instDB != nil && instDB.Region != "" {
 		client.SetRegion(instDB.Region)
 	}
-
-	// Strip composite ID prefix (tenantID:ocid)
-	if i := strings.IndexByte(instanceID, ':'); i >= 0 {
-		instanceID = instanceID[i+1:]
+	ocid := bareOCID(instanceID)
+	if !ociclient.ValidOCID(ocid) {
+		jsonErr(w, "invalid instance_id")
+		return
 	}
-	inst, err := client.GetInstance(r.Context(), instanceID)
+	inst, err := client.GetInstance(r.Context(), ocid)
 	if err != nil {
 		s.apiErr(w, r, "get instance: ", err)
 		return
 	}
-	metrics, err := client.GetMetrics(r.Context(), *inst.CompartmentId, instanceID)
+	metrics, err := client.GetMetrics(r.Context(), *inst.CompartmentId, ocid)
 	if err != nil {
 		s.apiErr(w, r, "metrics: ", err)
 		return
@@ -1489,15 +1697,22 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 		}
 		ch, err := client.ChatStream(r.Context(), req.Messages)
 		if err != nil {
+			s.logf(r, "ai stream: %v", err)
 			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprintf(w, "event: error\ndata: %s\n\n", err.Error())
+			fmt.Fprintf(w, "event: error\ndata: ai stream failed\n\n")
 			flusher.Flush()
 			return
 		}
 		var streamText strings.Builder
 		for token := range ch {
 			streamText.WriteString(token)
-			fmt.Fprintf(w, "data: %s\n\n", token)
+			// Frame multi-line tokens safely per SSE spec to avoid event injection.
+			safe := strings.ReplaceAll(token, "\r\n", "\n")
+			safe = strings.ReplaceAll(safe, "\r", "\n")
+			for _, line := range strings.Split(safe, "\n") {
+				fmt.Fprintf(w, "data: %s\n", line)
+			}
+			fmt.Fprintf(w, "\n")
 			flusher.Flush()
 		}
 		if convKey != "" && streamText.Len() > 0 {
@@ -1533,20 +1748,13 @@ func (s *Server) handleShell(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tenantID, _ := strconv.ParseInt(r.URL.Query().Get("tenant_id"), 10, 64)
-	t, err := s.store.GetTenant(tenantID)
-	if err != nil || t == nil {
-		jsonErr(w, "tenant not found")
-		return
-	}
-
-	client, err := s.clientFor(t)
-	if err != nil {
-		s.apiErr(w, r, "oci client: ", err)
+	client, _, ok := s.clientForInstance(tenantID, instanceID, w)
+	if !ok {
 		return
 	}
 
 	// get instance to verify it exists
-	inst, err := client.GetInstance(r.Context(), instanceID)
+	inst, err := client.GetInstance(r.Context(), bareOCID(instanceID))
 	if err != nil {
 		s.apiErr(w, r, "get instance: ", err)
 		return
@@ -1614,7 +1822,7 @@ func isTrustedProxy(addr string) bool {
 		}
 		return false
 	}
-	return ip.IsLoopback() || ip.IsPrivate()
+	return ip.IsLoopback()
 }
 
 // trustedProxyNets holds the parsed OCI_TRUSTED_PROXIES entries. It is set

@@ -180,7 +180,7 @@ async function loadCost() {
       end_date: dateRange.value[1],
       granularity: granularity.value,
       query_type: queryType.value,
-    })
+    }, { timeout: 120000 })
     result.value = res || null
     await nextTick()
     renderChart()
@@ -257,20 +257,21 @@ function renderDailyStackedBar() {
       axisPointer: { type: 'shadow' },
       formatter: (params) => {
         // params = array of { seriesName, value, color } for each stack segment
-        let html = `<div style="font-weight:600;margin-bottom:6px">${params[0].axisValue}</div>`
+        const safeCurrency = escapeHtml(currency)
+        let html = `<div style="font-weight:600;margin-bottom:6px">${escapeHtml(params[0].axisValue)}</div>`
         let total = 0
         params.forEach(p => {
           if (p.value > 0) {
             html += `<div style="display:flex;align-items:center;gap:6px;margin:2px 0">
-              <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${p.color};flex-shrink:0"></span>
-              <span style="flex:1">${p.seriesName}</span>
-              <span style="font-weight:600">${currency} ${p.value.toFixed(2)}</span>
+              <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${escapeHtml(p.color)};flex-shrink:0"></span>
+              <span style="flex:1">${escapeHtml(p.seriesName)}</span>
+              <span style="font-weight:600">${safeCurrency} ${p.value.toFixed(2)}</span>
             </div>`
             total += p.value
           }
         })
         html += `<div style="border-top:1px solid #ddd;margin-top:6px;padding-top:4px;font-weight:700">
-          Total: ${currency} ${total.toFixed(2)}
+          Total: ${safeCurrency} ${total.toFixed(2)}
         </div>`
         return html
       },
@@ -292,6 +293,16 @@ function renderDailyStackedBar() {
     },
     series,
   })
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[c]))
 }
 
 // MONTHLY: grouped bar chart — each service/category gets own bar with distinct color
@@ -351,20 +362,21 @@ function renderMonthlyGroupedBar() {
         const p = params[0]
         const catName = p.name
         const subs = catSubs[catName] || {}
+        const safeCurrency = escapeHtml(currency)
         // Sort sub-categories by cost desc
         const subEntries = Object.entries(subs).sort((a, b) => b[1] - a[1])
         let html = `<div style="font-weight:600;margin-bottom:6px">
-          <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${p.color};margin-right:6px;vertical-align:middle"></span>
-          ${catName}
+          <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${escapeHtml(p.color)};margin-right:6px;vertical-align:middle"></span>
+          ${escapeHtml(catName)}
         </div>`
         subEntries.forEach(([sub, v]) => {
           html += `<div style="display:flex;align-items:center;gap:6px;margin:2px 0;padding-left:16px">
-            <span style="flex:1;font-size:12px;color:#666">${sub}</span>
-            <span style="font-weight:600">${currency} ${v.toFixed(2)}</span>
+            <span style="flex:1;font-size:12px;color:#666">${escapeHtml(sub)}</span>
+            <span style="font-weight:600">${safeCurrency} ${v.toFixed(2)}</span>
           </div>`
         })
         html += `<div style="border-top:1px solid #ddd;margin-top:6px;padding-top:4px;font-weight:700">
-          Total: ${currency} ${p.value.toFixed(2)}
+          Total: ${safeCurrency} ${p.value.toFixed(2)}
         </div>`
         return html
       },

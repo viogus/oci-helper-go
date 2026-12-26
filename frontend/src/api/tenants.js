@@ -17,7 +17,7 @@ export function deleteTenant(id) {
 }
 
 export function syncTenant(id) {
-  return post('/sync/' + id)
+  return post('/sync/' + id, {}, { timeout: 180000 })
 }
 
 export function listKeys() {
@@ -29,5 +29,5 @@ export function uploadKeys(formData) {
 }
 
 export function uploadTenants(formData) {
-  return upload('/tenants/upload', formData)
+  return upload('/tenants/upload', formData, { timeout: 180000 })
 }

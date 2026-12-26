@@ -15,6 +15,8 @@ import (
 	"github.com/viogus/oci-helper-go/internal/telegram"
 )
 
+const maxStockAlerts = 100
+
 // ── REST: List / Create ─────────────────────────────────────────────────
 
 func (s *Server) handleStockAlerts(w http.ResponseWriter, r *http.Request) {
@@ -29,6 +31,9 @@ func (s *Server) handleStockAlerts(w http.ResponseWriter, r *http.Request) {
 		jsonOK(w, alerts)
 
 	case http.MethodPost:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		var a db.StockAlert
 		if err := json.NewDecoder(r.Body).Decode(&a); err != nil {
 			s.apiErr(w, r, "invalid body: ", err)
@@ -37,6 +42,18 @@ func (s *Server) handleStockAlerts(w http.ResponseWriter, r *http.Request) {
 		if a.TenantID == 0 || a.Region == "" || a.Shape == "" {
 			jsonErr(w, "tenantId, region, and shape are required")
 			return
+		}
+		if existing, err := s.store.ListStockAlerts(0); err == nil && len(existing) >= maxStockAlerts {
+			jsonErrStatus(w, "maximum stock alerts limit reached", http.StatusTooManyRequests)
+			return
+		}
+		if a.ChatID != 0 {
+			cfgChat := strings.TrimSpace(mustConfig(s.store, "telegram_chat_id"))
+			allowed, _ := strconv.ParseInt(cfgChat, 10, 64)
+			if allowed == 0 || a.ChatID != allowed {
+				jsonErr(w, "chatId must match configured telegram_chat_id")
+				return
+			}
 		}
 		if err := s.store.CreateStockAlert(&a); err != nil {
 			s.apiErr(w, r, "create stock alert: ", err)
@@ -89,10 +106,21 @@ func (s *Server) handleStockAlertByID(w http.ResponseWriter, r *http.Request) {
 		jsonOK(w, a)
 
 	case http.MethodPut:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		var a db.StockAlert
 		if err := json.NewDecoder(r.Body).Decode(&a); err != nil {
 			s.apiErr(w, r, "invalid body: ", err)
 			return
+		}
+		if a.ChatID != 0 {
+			cfgChat := strings.TrimSpace(mustConfig(s.store, "telegram_chat_id"))
+			allowed, _ := strconv.ParseInt(cfgChat, 10, 64)
+			if allowed == 0 || a.ChatID != allowed {
+				jsonErr(w, "chatId must match configured telegram_chat_id")
+				return
+			}
 		}
 		a.ID = id
 		if err := s.store.UpdateStockAlert(&a); err != nil {
@@ -104,6 +132,9 @@ func (s *Server) handleStockAlertByID(w http.ResponseWriter, r *http.Request) {
 		jsonOK(w, a)
 
 	case http.MethodDelete:
+		if !s.requireAdmin(w, r) {
+			return
+		}
 		if err := s.store.DeleteStockAlert(id); err != nil {
 			s.apiErr(w, r, "delete stock alert: ", err)
 			return
@@ -121,6 +152,9 @@ func (s *Server) handleStockAlertByID(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStockAlertCheck(w http.ResponseWriter, r *http.Request, id int64) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdmin(w, r) {
 		return
 	}
 
@@ -167,7 +201,11 @@ func (s *Server) startStockMonitor() {
 }
 
 func (s *Server) runStockCheck(tgToken string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
+	parentCtx := s.stopCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 55*time.Second)
 	defer cancel()
 
 	alerts, err := s.store.ListEnabledStockAlerts()
@@ -235,7 +273,11 @@ func (s *Server) checkOneStockAlert(a *db.StockAlert) (string, error) {
 		return "unknown", fmt.Errorf("oci client: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	parentCtx := s.stopCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 
 	return client.CheckInstanceStock(ctx, a.Region, a.Shape, a.AvailabilityDomain)

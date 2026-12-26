@@ -7,7 +7,9 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -30,6 +32,10 @@ func (s *Server) handleSSHKeys(w http.ResponseWriter, r *http.Request) {
 		jsonOK(w, map[string]interface{}{"data": list})
 
 	case http.MethodPost:
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+			s.handleSSHKeyUpload(w, r)
+			return
+		}
 		var req struct {
 			Action    string `json:"action"`
 			TenantID  int64  `json:"tenant_id"`
@@ -77,6 +83,80 @@ func (s *Server) handleSSHKeys(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (s *Server) handleSSHKeyUpload(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(4 << 20); err != nil {
+		s.apiErr(w, r, "parse multipart form: ", err)
+		return
+	}
+	f, fh, err := r.FormFile("file")
+	if err != nil {
+		jsonErr(w, "file field required")
+		return
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 2<<20))
+	if err != nil {
+		s.apiErr(w, r, "read key file: ", err)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		base := filepath.Base(fh.Filename)
+		name = strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	tenantID, _ := strconv.ParseInt(r.FormValue("tenant_id"), 10, 64)
+
+	if signer, err := gossh.ParsePrivateKey(raw); err == nil {
+		pub := signer.PublicKey()
+		pubStr := strings.TrimSpace(string(gossh.MarshalAuthorizedKey(pub)))
+		fingerprint := gossh.FingerprintSHA256(pub)
+		encKey, err := s.getSSHEncryptionKey()
+		if err != nil {
+			s.apiErr(w, r, "get encryption key: ", err)
+			return
+		}
+		encPriv, err := encryptSSHPrivateKey(encKey, raw)
+		if err != nil {
+			s.apiErr(w, r, "encrypt private key: ", err)
+			return
+		}
+		key := &db.SSHKey{
+			Name:        name,
+			PublicKey:   pubStr,
+			PrivateKey:  encPriv,
+			Fingerprint: fingerprint,
+			TenantID:    tenantID,
+		}
+		if err := s.store.CreateSSHKey(key); err != nil {
+			s.apiErr(w, r, "create ssh key: ", err)
+			return
+		}
+		s.audit(tenantID, "ssh:key:upload", fingerprint, r)
+		key.PrivateKey = ""
+		jsonOK(w, key)
+		return
+	}
+
+	if pub, _, _, _, err := gossh.ParseAuthorizedKey(raw); err == nil {
+		fingerprint := gossh.FingerprintSHA256(pub)
+		key := &db.SSHKey{
+			Name:        name,
+			PublicKey:   strings.TrimSpace(string(raw)),
+			Fingerprint: fingerprint,
+			TenantID:    tenantID,
+		}
+		if err := s.store.CreateSSHKey(key); err != nil {
+			s.apiErr(w, r, "create ssh key: ", err)
+			return
+		}
+		s.audit(tenantID, "ssh:key:upload", fingerprint, r)
+		jsonOK(w, key)
+		return
+	}
+
+	jsonErr(w, "invalid SSH key file (expected PEM private key or OpenSSH public key)")
 }
 
 func (s *Server) handleSSHKeyGenerate(w http.ResponseWriter, r *http.Request, req struct {

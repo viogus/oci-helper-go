@@ -175,8 +175,8 @@ async function loadVCNs() {
   if (!selectedTenantId.value) return
   vcnsLoading.value = true
   try {
-    const res = await get('/vcns', { tenant_id: selectedTenantId.value })
-    vcns.value = Array.isArray(res) ? res : []
+    const res = await get('/vcns', { tenant_id: selectedTenantId.value, size: 100 })
+    vcns.value = Array.isArray(res) ? res : (res?.data || [])
   } catch (e) {
     ElMessage.error('Failed to load VCNs')
     vcns.value = []
@@ -198,12 +198,11 @@ async function onVcnChange() {
 
 async function checkDefenseStatus() {
   try {
-    const cfg = await get('/config')
-    if (cfg.defense_enabled === 'true' && String(cfg.defense_vcn) === String(selectedVcnId.value)) {
-      defenseActive.value = true
-    } else {
-      defenseActive.value = false
-    }
+    const res = await get('/defense/status', {
+      tenant_id: selectedTenantId.value,
+      vcn_id: selectedVcnId.value
+    })
+    defenseActive.value = !!res?.enabled
   } catch (e) {
     defenseActive.value = false
   }

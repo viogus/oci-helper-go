@@ -1,7 +1,7 @@
 import { get, post } from './index.js'
 
 export function getTrafficData(data) {
-  return post('/traffic', data)
+  return post('/traffic', data, { timeout: 120000 })
 }
 
 export function getInstances(tenantId) {

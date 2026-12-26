@@ -356,14 +356,14 @@ function parseConfig() {
   if (m.key_file) {
     const bn = m.key_file.replace(/\\/g, '/').split('/').pop()
     form.keyFile = ''
-    keyInfo.value = t.value('tenant.willUse') + bn + ' (upload it if not yet on server)'
+    keyInfo.value = t('tenant.willUse') + bn + ' (upload it if not yet on server)'
   }
 }
 
 // --- key management ---
 function onKeySelect() {
   if (form.keyFile) {
-    keyInfo.value = t.value('tenant.serverKey') + form.keyFile
+    keyInfo.value = t('tenant.serverKey') + form.keyFile
   } else {
     keyInfo.value = ''
   }
@@ -405,7 +405,7 @@ async function uploadKeyFile(file) {
     if (result.saved && result.saved.length) {
       const name = result.saved[0]
       form.keyFile = name
-      keyInfo.value = t.value('tenant.uploaded') + name + ' - will use this key'
+      keyInfo.value = t('tenant.uploaded') + name + ' - will use this key'
     }
     await loadKeys()
   } catch (e) {
@@ -494,7 +494,7 @@ async function handleDelete(id) {
     ElMessage.success('Tenant deleted')
     loadTenants()
   } catch (err) {
-    if (err !== 'cancel') {
+    if (err !== 'cancel' && err !== 'close') {
       ElMessage.error(err.response?.data?.error || 'Delete failed')
     }
   }
@@ -533,7 +533,7 @@ async function refreshAllPlans() {
   if (!ids.length) return
   refreshingPlans.value = true
   try {
-    const res = await post('/tenants/refresh-plan-type/batch', { tenant_ids: ids })
+    const res = await post('/tenants/refresh-plan-type/batch', { tenant_ids: ids }, { timeout: 180000 })
     const done = res?.results?.length ?? 0
     ElMessage.success(`已刷新 ${done}/${ids.length} 个租户的套餐`)
     loadTenants()

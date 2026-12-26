@@ -184,7 +184,7 @@ onMounted(async () => {
 async function loadCondition() {
   if (!singleAccount.value) return
   try {
-    const res = await get('/traffic/getCondition', { tenant_id: accountId.value })
+    const res = await get('/traffic/getCondition', { tenant_id: accountId.value }, { timeout: 90000 })
     regionOptions.value = res?.regionOptions || []
     instanceOptions.value = res?.instanceOptions || {}
   } catch {}
@@ -225,7 +225,7 @@ async function onInstanceChange() {
   vnicOptions.value = []
   if (!region.value || !selectedInstance.value) return
   try {
-    const res = await get('/traffic/fetchVnics', { tenant_id: accountId.value, instance_id: selectedInstance.value, region: region.value })
+    const res = await get('/traffic/fetchVnics', { tenant_id: accountId.value, instance_id: selectedInstance.value, region: region.value }, { timeout: 90000 })
     vnicOptions.value = Array.isArray(res) ? res : []
     if (vnicOptions.value.length === 1) selectedVnic.value = vnicOptions.value[0].value
   } catch {}
@@ -297,7 +297,7 @@ async function loadTraffic() {
       region: region.value,
       vnic_id: selectedVnic.value,
       ...windowBody(),
-    })
+    }, { timeout: 120000 })
     trafficData.value = res?.data || []
     await nextTick()
     renderChart()

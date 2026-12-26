@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -16,8 +17,14 @@ import (
 )
 
 const (
-	defaultBaseURL   = "https://api.cloudflare.com/client/v4"
-	maxResponseBytes = 10 << 20 // 10 MiB
+	defaultBaseURL     = "https://api.cloudflare.com/client/v4"
+	maxResponseBytes   = 10 << 20 // 10 MiB
+	maxPaginationPages = 100
+)
+
+var (
+	errInvalidInput     = errors.New("cloudflare: invalid input")
+	errResponseTooLarge = errors.New("cloudflare: response too large")
 )
 
 type APIError struct {
@@ -39,7 +46,11 @@ func (e *APIError) Error() string {
 // IsRetryable reports whether err represents a transient failure (rate limit,
 // 5xx, or transport error) that is worth retrying.
 func IsRetryable(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errInvalidInput) ||
+		errors.Is(err, errResponseTooLarge) {
 		return false
 	}
 	var apiErr *APIError
@@ -71,11 +82,20 @@ type DNSRecord struct {
 	Comment string `json:"comment,omitempty"`
 }
 
+type resultInfo struct {
+	Page       int `json:"page"`
+	PerPage    int `json:"per_page"`
+	Count      int `json:"count"`
+	TotalPages int `json:"total_pages"`
+	TotalCount int `json:"total_count"`
+}
+
 type apiResponse[T any] struct {
-	Success  bool  `json:"success"`
-	Errors   []any `json:"errors"`
-	Messages []any `json:"messages"`
-	Result   T     `json:"result"`
+	Success    bool       `json:"success"`
+	Errors     []any      `json:"errors"`
+	Messages   []any      `json:"messages"`
+	Result     T          `json:"result"`
+	ResultInfo resultInfo `json:"result_info"`
 }
 
 func New(token string) *Client {
@@ -106,7 +126,7 @@ func (c *Client) WithContext(ctx context.Context) *Client {
 
 func (c *Client) GetZone(zoneID string) (*Zone, error) {
 	if zoneID == "" {
-		return nil, fmt.Errorf("cloudflare: zone ID required")
+		return nil, fmt.Errorf("%w: zone ID required", errInvalidInput)
 	}
 	var resp apiResponse[Zone]
 	if err := c.do("GET", "/zones/"+url.PathEscape(zoneID), nil, &resp); err != nil {
@@ -136,47 +156,59 @@ func CanonicalDNSName(name, zoneName string) string {
 
 func (c *Client) ListZones() ([]Zone, error) {
 	var all []Zone
-	page := 1
-	for {
+	const perPage = 50 // Cloudflare GET /zones max per_page is 50
+	for page := 1; page <= maxPaginationPages; page++ {
 		var resp apiResponse[[]Zone]
-		path := "/zones?" + url.Values{"page": {strconv.Itoa(page)}, "per_page": {"100"}}.Encode()
+		path := "/zones?" + url.Values{"page": {strconv.Itoa(page)}, "per_page": {strconv.Itoa(perPage)}}.Encode()
 		if err := c.do("GET", path, nil, &resp); err != nil {
 			return nil, err
 		}
 		all = append(all, resp.Result...)
-		if len(resp.Result) < 100 {
+		if resp.ResultInfo.TotalPages > 0 {
+			if page >= resp.ResultInfo.TotalPages {
+				break
+			}
+		} else if len(resp.Result) < perPage {
 			break
 		}
-		page++
+		if page == maxPaginationPages {
+			log.Printf("[cloudflare] warning: ListZones hit pagination cap (%d pages); results may be truncated", maxPaginationPages)
+		}
 	}
 	return all, nil
 }
 
 func (c *Client) ListDNSRecords(zoneID string) ([]DNSRecord, error) {
 	if zoneID == "" {
-		return nil, fmt.Errorf("cloudflare: zone ID required")
+		return nil, fmt.Errorf("%w: zone ID required", errInvalidInput)
 	}
 	escapedZone := url.PathEscape(zoneID)
 	var all []DNSRecord
-	page := 1
-	for {
+	const perPage = 100
+	for page := 1; page <= maxPaginationPages; page++ {
 		var resp apiResponse[[]DNSRecord]
-		path := "/zones/" + escapedZone + "/dns_records?" + url.Values{"page": {strconv.Itoa(page)}, "per_page": {"100"}}.Encode()
+		path := "/zones/" + escapedZone + "/dns_records?" + url.Values{"page": {strconv.Itoa(page)}, "per_page": {strconv.Itoa(perPage)}}.Encode()
 		if err := c.do("GET", path, nil, &resp); err != nil {
 			return nil, err
 		}
 		all = append(all, resp.Result...)
-		if len(resp.Result) < 100 {
+		if resp.ResultInfo.TotalPages > 0 {
+			if page >= resp.ResultInfo.TotalPages {
+				break
+			}
+		} else if len(resp.Result) < perPage {
 			break
 		}
-		page++
+		if page == maxPaginationPages {
+			log.Printf("[cloudflare] warning: ListDNSRecords(%s) hit pagination cap (%d pages); results may be truncated", zoneID, maxPaginationPages)
+		}
 	}
 	return all, nil
 }
 
 func (c *Client) CreateDNSRecord(zoneID string, record DNSRecord) (*DNSRecord, error) {
 	if zoneID == "" {
-		return nil, fmt.Errorf("cloudflare: zone ID required")
+		return nil, fmt.Errorf("%w: zone ID required", errInvalidInput)
 	}
 	var resp apiResponse[DNSRecord]
 	if err := c.do("POST", "/zones/"+url.PathEscape(zoneID)+"/dns_records", record, &resp); err != nil {
@@ -187,7 +219,7 @@ func (c *Client) CreateDNSRecord(zoneID string, record DNSRecord) (*DNSRecord, e
 
 func (c *Client) UpdateDNSRecord(zoneID, recordID string, record DNSRecord) (*DNSRecord, error) {
 	if zoneID == "" || recordID == "" {
-		return nil, fmt.Errorf("cloudflare: zone ID and record ID required")
+		return nil, fmt.Errorf("%w: zone ID and record ID required", errInvalidInput)
 	}
 	var resp apiResponse[DNSRecord]
 	path := "/zones/" + url.PathEscape(zoneID) + "/dns_records/" + url.PathEscape(recordID)
@@ -199,7 +231,7 @@ func (c *Client) UpdateDNSRecord(zoneID, recordID string, record DNSRecord) (*DN
 
 func (c *Client) DeleteDNSRecord(zoneID, recordID string) error {
 	if zoneID == "" || recordID == "" {
-		return fmt.Errorf("cloudflare: zone ID and record ID required")
+		return fmt.Errorf("%w: zone ID and record ID required", errInvalidInput)
 	}
 	var resp apiResponse[any]
 	path := "/zones/" + url.PathEscape(zoneID) + "/dns_records/" + url.PathEscape(recordID)
@@ -213,7 +245,7 @@ func (c *Client) UpdateDNSRecordIP(zoneID, name, newIP string) error {
 func (c *Client) UpdateDNSRecordIPWithZone(zoneID, zoneName, name, newIP string) error {
 	trimmed := strings.ToLower(strings.TrimRight(strings.TrimSpace(name), "."))
 	if trimmed == "" {
-		return fmt.Errorf("dns record name required")
+		return fmt.Errorf("%w: dns record name required", errInvalidInput)
 	}
 	zn := strings.ToLower(strings.TrimRight(strings.TrimSpace(zoneName), "."))
 	if zn == "" {
@@ -329,7 +361,7 @@ func (c *Client) do(method, path string, body interface{}, result interface{}) e
 		return fmt.Errorf("read: %w", err)
 	}
 	if len(raw) > maxResponseBytes {
-		return fmt.Errorf("cloudflare: response body exceeded %d bytes", maxResponseBytes)
+		return fmt.Errorf("%w: exceeded %d bytes", errResponseTooLarge, maxResponseBytes)
 	}
 
 	// Check Cloudflare API success before returning typed result

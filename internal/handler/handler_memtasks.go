@@ -33,9 +33,13 @@ type memTask struct {
 	TaskType            string        `json:"task_type"` // "change_ip" or "update_cfg"
 	Paused              bool          `json:"paused"`
 	Attempts            int64         `json:"attempts"`
-	CreatedAt           string        `json:"created_at"`
-	Cancel              chan struct{} `json:"-"`
+	CreatedAt           string             `json:"created_at"`
+	Cancel              chan struct{}      `json:"-"`
+	ctx                 context.Context    `json:"-"`
+	cancelFn            context.CancelFunc `json:"-"`
 }
+
+const maxMemTasks = 100
 
 var (
 	memTasks   = make(map[string]*memTask)
@@ -119,11 +123,29 @@ func (s *Server) handleMemTasks(w http.ResponseWriter, r *http.Request, taskType
 
 		switch req.Action {
 		case "add":
-			id := generateID()
+			if req.TenantID <= 0 || req.InstanceID == "" {
+				jsonErr(w, "tenant_id and instance_id required")
+				return
+			}
+			compID := compositeInstanceID(req.TenantID, req.InstanceID)
+			if inst, err := s.store.GetInstanceByID(compID); err == nil && inst != nil && inst.TenantID != 0 && inst.TenantID != req.TenantID {
+				jsonErr(w, "instance does not belong to the selected tenant")
+				return
+			}
+			id, idErr := generateID()
+			if idErr != nil {
+				s.apiErr(w, r, "generate task id: ", idErr)
+				return
+			}
+			parentCtx := s.stopCtx
+			if parentCtx == nil {
+				parentCtx = context.Background()
+			}
+			taskCtx, taskCancel := context.WithCancel(parentCtx)
 			task := &memTask{
 				ID:                  id,
 				TenantID:            req.TenantID,
-				InstanceID:          req.InstanceID,
+				InstanceID:          compID,
 				CidrList:            req.CidrList,
 				Ocpus:               req.Ocpus,
 				Memory:              req.Memory,
@@ -138,6 +160,8 @@ func (s *Server) handleMemTasks(w http.ResponseWriter, r *http.Request, taskType
 				TaskType:            taskType,
 				CreatedAt:           time.Now().Format("2006-01-02 15:04:05"),
 				Cancel:              make(chan struct{}),
+				ctx:                 taskCtx,
+				cancelFn:            taskCancel,
 			}
 			// Get tenant info for display
 			if tenant, err := s.store.GetTenant(req.TenantID); err == nil && tenant != nil {
@@ -145,6 +169,12 @@ func (s *Server) handleMemTasks(w http.ResponseWriter, r *http.Request, taskType
 				task.Region = tenant.Region
 			}
 			memTasksMu.Lock()
+			if len(memTasks) >= maxMemTasks {
+				memTasksMu.Unlock()
+				taskCancel()
+				jsonErrStatus(w, "too many active in-memory tasks", http.StatusTooManyRequests)
+				return
+			}
 			memTasks[id] = task
 			memTasksMu.Unlock()
 
@@ -160,7 +190,7 @@ func (s *Server) handleMemTasks(w http.ResponseWriter, r *http.Request, taskType
 		case "pause":
 			memTasksMu.Lock()
 			for _, id := range req.TaskIDs {
-				if t, ok := memTasks[id]; ok {
+				if t, ok := memTasks[id]; ok && t.TaskType == taskType {
 					t.Paused = true
 				}
 			}
@@ -170,7 +200,7 @@ func (s *Server) handleMemTasks(w http.ResponseWriter, r *http.Request, taskType
 		case "resume":
 			memTasksMu.Lock()
 			for _, id := range req.TaskIDs {
-				if t, ok := memTasks[id]; ok {
+				if t, ok := memTasks[id]; ok && t.TaskType == taskType {
 					t.Paused = false
 				}
 			}
@@ -180,8 +210,11 @@ func (s *Server) handleMemTasks(w http.ResponseWriter, r *http.Request, taskType
 		case "delete":
 			memTasksMu.Lock()
 			for _, id := range req.TaskIDs {
-				if t, ok := memTasks[id]; ok {
+				if t, ok := memTasks[id]; ok && t.TaskType == taskType {
 					close(t.Cancel)
+					if t.cancelFn != nil {
+						t.cancelFn()
+					}
 					delete(memTasks, id)
 				}
 			}
@@ -197,6 +230,11 @@ func (s *Server) handleMemTasks(w http.ResponseWriter, r *http.Request, taskType
 }
 
 func (s *Server) runChangeIPLoop(task *memTask) {
+	defer func() {
+		if task.cancelFn != nil {
+			task.cancelFn()
+		}
+	}()
 	if s.runChangeIPAttempt(task) {
 		return
 	}
@@ -245,10 +283,17 @@ func (s *Server) runChangeIPAttempt(task *memTask) bool {
 	if inst, err := s.store.GetInstanceByID(compID); err == nil && inst != nil && inst.Region != "" {
 		client.SetRegion(inst.Region)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	parentCtx := task.ctx
+	if parentCtx == nil {
+		parentCtx = s.stopCtx
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 120*time.Second)
 	newIP, err := client.ChangeInstanceIP(ctx, bareOCID(task.InstanceID), task.CidrList)
 	cancel()
-	if err != nil {
+	if err != nil || parentCtx.Err() != nil {
 		return false
 	}
 	log.Printf("[mem-task] change-ip done: %s -> %s", compID, newIP)
@@ -271,6 +316,11 @@ func (s *Server) runChangeIPAttempt(task *memTask) bool {
 }
 
 func (s *Server) runUpdateCfgLoop(task *memTask) {
+	defer func() {
+		if task.cancelFn != nil {
+			task.cancelFn()
+		}
+	}()
 	if s.runUpdateCfgAttempt(task) {
 		return
 	}
@@ -336,10 +386,17 @@ func (s *Server) runUpdateCfgAttempt(task *memTask) bool {
 	if inst, err := s.store.GetInstanceByID(compID); err == nil && inst != nil && inst.Region != "" {
 		client.SetRegion(inst.Region)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	parentCtx := task.ctx
+	if parentCtx == nil {
+		parentCtx = s.stopCtx
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 120*time.Second)
 	err = client.UpdateInstance(ctx, bareOCID(task.InstanceID), task.Shape, ocpu, mem)
 	cancel()
-	if err != nil {
+	if err != nil || parentCtx.Err() != nil {
 		return false
 	}
 	log.Printf("[mem-task] update-cfg done: %s", task.InstanceID)
@@ -350,11 +407,10 @@ func (s *Server) runUpdateCfgAttempt(task *memTask) bool {
 	return true
 }
 
-func generateID() string {
+func generateID() (string, error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
-		// fallback to timestamp if rand fails (should never happen)
-		return fmt.Sprintf("%x", time.Now().UnixNano())
+		return "", err
 	}
-	return fmt.Sprintf("%x", b)
+	return fmt.Sprintf("%x", b), nil
 }

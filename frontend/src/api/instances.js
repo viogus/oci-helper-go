@@ -5,7 +5,12 @@ export function listInstances(params = {}) {
 }
 
 export function instanceAction(instanceId, action, extra = {}) {
-  return post('/instances/' + instanceId, { action, ...extra })
+  const payload = { action, ...extra }
+  if (!payload.tenantId && typeof instanceId === 'string' && instanceId.includes(':')) {
+    const tid = Number(instanceId.split(':')[0])
+    if (tid > 0) payload.tenantId = tid
+  }
+  return post('/instances/' + encodeURIComponent(instanceId), payload)
 }
 
 export function batchStart(payload) {
@@ -17,7 +22,7 @@ export function changeShape(data) {
 }
 
 export function changeBootVolume(data) {
-  return post('/instances/change-boot-volume', data)
+  return post('/instances/change-boot-volume', data, { timeout: 180000 })
 }
 
 export function attachIPv6(data) {

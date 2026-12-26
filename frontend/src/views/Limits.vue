@@ -136,7 +136,7 @@ async function onTenantChange() {
   items.value = []
   if (!tenantId.value) return
   try {
-    const res = await get('/traffic/getCondition', { tenant_id: tenantId.value })
+    const res = await get('/traffic/getCondition', { tenant_id: tenantId.value }, { timeout: 90000 })
     regionOptions.value = res?.regionOptions || []
   } catch (e) {
     ElMessage.error('Failed to load regions')

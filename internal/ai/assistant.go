@@ -79,7 +79,7 @@ func (c *Client) Chat(messages []ChatMessage) (string, error) {
 	}
 
 	var chatResp ChatResponse
-	if err := json.NewDecoder(resp.Body).Decode(&chatResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&chatResp); err != nil {
 		return "", fmt.Errorf("decode: %w", err)
 	}
 	if len(chatResp.Choices) == 0 {
@@ -128,16 +128,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []ChatMessage) (<-chan
 			}
 		}()
 
-		reader := bufio.NewReader(resp.Body)
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				if err != io.EOF {
-					ch <- fmt.Sprintf("[error: %v]", err)
-				}
-				return
-			}
-			line = strings.TrimSpace(line)
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 16*1024), 256*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
 			if !strings.HasPrefix(line, "data: ") {
 				continue
 			}
@@ -163,6 +157,13 @@ func (c *Client) ChatStream(ctx context.Context, messages []ChatMessage) (<-chan
 				}
 			}
 		}
+		if err := scanner.Err(); err != nil {
+			log.Printf("[ai] stream read error: %v", err)
+			select {
+			case ch <- "[error: stream interrupted]":
+			case <-ctx.Done():
+			}
+		}
 	}()
 	return ch, nil
 }
@@ -183,7 +184,7 @@ func Search(query string) (string, error) {
 			Text string `json:"Text"`
 		} `json:"RelatedTopics"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&result); err != nil {
 		return "", fmt.Errorf("search decode: %w", err)
 	}
 

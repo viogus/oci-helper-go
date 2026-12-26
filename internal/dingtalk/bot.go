@@ -4,10 +4,15 @@ package dingtalk
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"time"
 )
+
+const maxResponseBytes = 1 << 20
 
 type Bot struct {
 	webhookURL string
@@ -32,7 +37,12 @@ type textMessage struct {
 func New(webhookURL string) *Bot {
 	return &Bot{
 		webhookURL: webhookURL,
-		client:     &http.Client{Timeout: 15 * time.Second},
+		client: &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -56,7 +66,11 @@ func (b *Bot) send(msg interface{}) error {
 	}
 	resp, err := b.client.Post(b.webhookURL, "application/json", bytes.NewReader(data))
 	if err != nil {
-		return fmt.Errorf("post: %w", err)
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return fmt.Errorf("post: %v", ue.Err)
+		}
+		return fmt.Errorf("post failed")
 	}
 	defer resp.Body.Close()
 
@@ -64,7 +78,7 @@ func (b *Bot) send(msg interface{}) error {
 		ErrCode int    `json:"errcode"`
 		ErrMsg  string `json:"errmsg"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&result); err != nil {
 		return fmt.Errorf("decode: %w", err)
 	}
 	if result.ErrCode != 0 {

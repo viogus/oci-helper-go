@@ -88,6 +88,10 @@ func (s *Server) handleBootVolumeByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.requireAdmin(w, r) {
+		return
+	}
+
 	var req struct {
 		TenantID   int64  `json:"tenantId"`
 		SizeInGBs  int64  `json:"sizeInGBs"`

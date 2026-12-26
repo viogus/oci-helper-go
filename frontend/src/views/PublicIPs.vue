@@ -294,7 +294,7 @@ async function handleDelete(ip) {
       }
     )
     deletingId.value = ip.id
-    await del('/public-ips/' + ip.id + '?tenant_id=' + tenantId.value)
+    await del('/public-ips/' + encodeURIComponent(ip.id), { params: { tenant_id: tenantId.value } })
     ElMessage.success('Public IP deleted')
     await loadPublicIPs()
   } catch (err) {
@@ -325,7 +325,7 @@ async function handleReplaceIP() {
     if (cidrStr) {
       payload.cidr_list = cidrStr.split(',').map(s => s.trim()).filter(Boolean)
     }
-    const res = await post('/instances/change-ip', payload)
+    const res = await post('/instances/change-ip', payload, { timeout: 180000 })
     ElMessage.success('IP replaced' + (res.new_ip ? ' -> ' + res.new_ip : ''))
     replaceForm.value.instanceId = ''
     replaceForm.value.cidrList = ''

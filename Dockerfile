@@ -23,7 +23,8 @@ FROM scratch
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /etc/passwd /etc/group /etc/
 COPY --from=builder /app/oci-helper /oci-helper
-COPY --from=builder /tmp/oci-helper/keys /app/oci-helper/keys
+COPY --from=builder --chown=65534:65534 /tmp/oci-helper /app/oci-helper
 USER 65534:65534
 EXPOSE 8818
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["/oci-helper", "health"]
 CMD ["/oci-helper"]

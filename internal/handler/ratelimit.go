@@ -38,6 +38,8 @@ func newLoginRateLimiter() *loginRateLimiter {
 	return rl
 }
 
+const maxLimiterEntries = 10000
+
 func (rl *loginRateLimiter) allow(ip string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -45,11 +47,45 @@ func (rl *loginRateLimiter) allow(ip string) bool {
 	now := time.Now()
 	entry, ok := rl.entries[ip]
 	if !ok || now.Sub(entry.start) > rl.window {
+		if !ok && len(rl.entries) >= maxLimiterEntries {
+			for k, e := range rl.entries {
+				if now.Sub(e.start) > rl.window {
+					delete(rl.entries, k)
+				}
+			}
+			if len(rl.entries) >= maxLimiterEntries {
+				var oldestK string
+				var oldestT time.Time
+				for k, e := range rl.entries {
+					if oldestK == "" || e.start.Before(oldestT) {
+						oldestK, oldestT = k, e.start
+					}
+				}
+				delete(rl.entries, oldestK)
+			}
+		}
 		rl.entries[ip] = &rateLimitEntry{count: 1, start: now}
 		return true
 	}
 	entry.count++
 	if entry.count >= rl.maxHits {
+		if _, exists := rl.blockedIPs[ip]; !exists && len(rl.blockedIPs) >= maxLimiterEntries {
+			for k, t := range rl.blockedIPs {
+				if now.Sub(t) > rl.blockTTL {
+					delete(rl.blockedIPs, k)
+				}
+			}
+			if len(rl.blockedIPs) >= maxLimiterEntries {
+				var oldestK string
+				var oldestT time.Time
+				for k, t := range rl.blockedIPs {
+					if oldestK == "" || t.Before(oldestT) {
+						oldestK, oldestT = k, t
+					}
+				}
+				delete(rl.blockedIPs, oldestK)
+			}
+		}
 		rl.blockedIPs[ip] = now
 		return false
 	}
@@ -125,20 +161,34 @@ func (rl *loginRateLimiter) stop() {
 }
 
 func extractIP(r *http.Request) string {
-	// Check X-Forwarded-For from trusted proxies first. Use the right-most
-	// valid address: with one reverse proxy in front, earlier entries are
-	// client-controlled and must not be trusted (otherwise a caller can spoof
-	// the first value and bypass login/IP rate limits).
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" && isTrustedProxy(r.RemoteAddr) {
-		parts := strings.Split(xff, ",")
-		if ip := strings.TrimSpace(parts[len(parts)-1]); net.ParseIP(ip) != nil {
-			return ip
+	// Trust forwarded headers only when the immediate peer is a trusted proxy.
+	// Walk X-Forwarded-For from right to left, skipping trusted proxy hops so
+	// multi-proxy deployments resolve the real client IP without trusting
+	// spoofed left-side entries.
+	if isTrustedProxy(r.RemoteAddr) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			var fallback string
+			for i := len(parts) - 1; i >= 0; i-- {
+				ip := strings.TrimSpace(parts[i])
+				if net.ParseIP(ip) == nil {
+					break
+				}
+				if fallback == "" {
+					fallback = ip
+				}
+				if !isTrustedProxy(ip) {
+					return ip
+				}
+			}
+			if fallback != "" {
+				return fallback
+			}
 		}
-	}
-	// Fall back to X-Real-IP from trusted proxies.
-	if xri := r.Header.Get("X-Real-IP"); xri != "" && isTrustedProxy(r.RemoteAddr) {
-		if ip := strings.TrimSpace(xri); net.ParseIP(ip) != nil {
-			return ip
+		if xri := r.Header.Get("X-Real-IP"); xri != "" {
+			if ip := strings.TrimSpace(xri); net.ParseIP(ip) != nil {
+				return ip
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -210,6 +260,23 @@ func (l *keyedWindowLimiter) allow(key string) bool {
 	}
 	e, ok := l.entries[key]
 	if !ok || now.Sub(e.start) > l.window {
+		if !ok && len(l.entries) >= maxLimiterEntries {
+			for k, ent := range l.entries {
+				if now.Sub(ent.start) > l.window {
+					delete(l.entries, k)
+				}
+			}
+			if len(l.entries) >= maxLimiterEntries {
+				var oldestK string
+				var oldestT time.Time
+				for k, ent := range l.entries {
+					if oldestK == "" || ent.start.Before(oldestT) {
+						oldestK, oldestT = k, ent.start
+					}
+				}
+				delete(l.entries, oldestK)
+			}
+		}
 		l.entries[key] = &rateLimitEntry{count: 1, start: now}
 		return true
 	}

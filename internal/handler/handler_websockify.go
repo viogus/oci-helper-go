@@ -25,6 +25,14 @@ var vncUpgrader = websocket.Upgrader{
 //
 // GET /api/instances/vnc/proxy?tenant_id=X&instance_id=Y&ssh_key_id=Z
 func (s *Server) handleVNCProxy(w http.ResponseWriter, r *http.Request) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		http.Error(w, "Upgrade Required", http.StatusUpgradeRequired)
+		return
+	}
+	if !sameOriginWS(r) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 	tenantID, _ := strconv.ParseInt(r.URL.Query().Get("tenant_id"), 10, 64)
 	instanceID := r.URL.Query().Get("instance_id")
 	sshKeyID, _ := strconv.ParseInt(r.URL.Query().Get("ssh_key_id"), 10, 64)
@@ -88,7 +96,9 @@ func (s *Server) handleVNCProxy(w http.ResponseWriter, r *http.Request) {
 	// Uses a background context so cleanup still works if the request context
 	// has been cancelled. Duplicate deletes are harmless — OCI returns 404.
 	defer func() {
-		if delErr := client.DeleteConsoleConnection(context.Background(), consoleID); delErr != nil {
+		delCtx, delCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer delCancel()
+		if delErr := client.DeleteConsoleConnection(delCtx, consoleID); delErr != nil {
 			log.Printf("[vnc-proxy] cleanup console %s: %v", consoleID, delErr)
 		}
 	}()
@@ -143,8 +153,39 @@ func (s *Server) handleVNCProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Step 6: Bidirectional copy between WebSocket and VNC TCP
 	var wg sync.WaitGroup
+	var wsWriteMu sync.Mutex
 	done := make(chan struct{})
 	var closeDone sync.Once
+
+	_ = wsConn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	wsConn.SetPongHandler(func(string) error {
+		_ = wsConn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		return nil
+	})
+
+	// Keepalive Ping loop so idle VNC sessions do not trip the 60s read deadline.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer recoverBackground("vnc-ws-ping")
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				err := wsConn.WriteMessage(websocket.PingMessage, nil)
+				wsWriteMu.Unlock()
+				if err != nil {
+					closeDone.Do(func() { close(done) })
+					return
+				}
+			}
+		}
+	}()
 
 	// VNC TCP → WebSocket (read raw bytes, send as binary frames)
 	wg.Add(1)
@@ -156,7 +197,11 @@ func (s *Server) handleVNCProxy(w http.ResponseWriter, r *http.Request) {
 		for {
 			n, readErr := vncTCP.Read(buf)
 			if n > 0 {
-				if writeErr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n]); writeErr != nil {
+				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				writeErr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
+				wsWriteMu.Unlock()
+				if writeErr != nil {
 					return
 				}
 			}
